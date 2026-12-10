@@ -134,34 +134,6 @@ impl LinkContext {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn split() -> LinkContext {
-        LinkContext {
-            folder: vec!["Days".into()],
-            days_folder: vec!["Days".into()],
-            pages_folder: vec!["Pages".into()],
-        }
-    }
-
-    #[test]
-    fn resolves_relative_links() {
-        let context = split();
-        assert_eq!(context.resolve("../Pages/A%20B.md#x").as_deref(), Some("Pages/A B.md"));
-        assert_eq!(context.resolve("https://x"), None);
-        assert_eq!(context.resolve("../../x.md"), None);
-        assert_eq!(context.page_name("../Pages/A.md").as_deref(), Some("A.md"));
-        assert_eq!(context.day("2026-01-01.md"), Some(CalendarDate::new(2026, 1, 1)));
-    }
-
-    #[test]
-    fn writes_relative_destinations() {
-        assert_eq!(split().destination_to_page("A B.md"), "../Pages/A%20B.md");
-        assert_eq!(split().destination_to("Days/x.md"), "x.md");
-    }
-}
 
 impl LinkContext {
     /// `text` with its relative links rewritten for a note that moved from
@@ -213,5 +185,34 @@ impl LinkContext {
             }
         }
         (result != text).then_some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split() -> LinkContext {
+        LinkContext {
+            folder: vec!["Days".into()],
+            days_folder: vec!["Days".into()],
+            pages_folder: vec!["Pages".into()],
+        }
+    }
+
+    #[test]
+    fn resolves_relative_links() {
+        let context = split();
+        assert_eq!(context.resolve("../Pages/A%20B.md#x").as_deref(), Some("Pages/A B.md"));
+        assert_eq!(context.resolve("https://x"), None);
+        assert_eq!(context.resolve("../../x.md"), None);
+        assert_eq!(context.page_name("../Pages/A.md").as_deref(), Some("A.md"));
+        assert_eq!(context.day("2026-01-01.md"), Some(CalendarDate::new(2026, 1, 1)));
+    }
+
+    #[test]
+    fn writes_relative_destinations() {
+        assert_eq!(split().destination_to_page("A B.md"), "../Pages/A%20B.md");
+        assert_eq!(split().destination_to("Days/x.md"), "x.md");
     }
 }

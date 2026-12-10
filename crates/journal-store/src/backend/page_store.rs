@@ -119,7 +119,7 @@ impl PageNaming {
         if CalendarDate::parse_iso8601(&title).is_some() {
             title.push_str(" (page)");
         }
-        let limit = room.min(Self::LONGEST_TITLE).max(8);
+        let limit = room.clamp(8, Self::LONGEST_TITLE.max(8));
         if char_count(&title) > limit {
             let mut cut = prefix_chars(&title, limit).to_owned();
             if let Some(space) = cut.rfind(' ') {

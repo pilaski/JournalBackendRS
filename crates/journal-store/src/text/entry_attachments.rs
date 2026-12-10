@@ -374,7 +374,7 @@ fn attribute_value(bytes: &[u8], i: &mut usize) -> Option<Range<usize>> {
         }
         *i += 1;
     }
-    (start < *i).then(|| start..*i)
+    (start < *i).then_some(start..*i)
 }
 
 /// The `]` that closes the `[` at `open`, allowing nested brackets and

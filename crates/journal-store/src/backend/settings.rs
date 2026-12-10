@@ -359,7 +359,7 @@ impl BackendSettings {
                 changed = true;
             }
         }
-        changed.then(|| Self { values: moved })
+        changed.then_some(Self { values: moved })
     }
 }
 

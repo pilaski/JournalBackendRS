@@ -114,9 +114,9 @@ impl LocalMirror {
     const INDEX_FILE: &'static str = "index.json";
     const STAMP_FILE: &'static str = "synced-at.json";
 
-    /// The mirror for `identity`, under `parent`.
+    /// The mirror for `identity`, under `parent/LocalMirror`.
     pub fn new(identity: &str, parent: &Path) -> Result<Self> {
-        Ok(Self { directory: journal_directory(parent, identity)? })
+        Ok(Self { directory: journal_directory(&parent.join("LocalMirror"), identity)? })
     }
 
     /// The paths the mirror holds a copy of.
@@ -279,9 +279,9 @@ pub struct PendingWrites {
 }
 
 impl PendingWrites {
-    /// The held writes for `identity`, under `parent`.
+    /// The held writes for `identity`, under `parent/PendingWrites`.
     pub fn new(identity: &str, parent: &Path) -> Result<Self> {
-        Ok(Self { directory: journal_directory(parent, identity)? })
+        Ok(Self { directory: journal_directory(&parent.join("PendingWrites"), identity)? })
     }
 
     /// The paths with a write waiting.
@@ -360,9 +360,9 @@ pub struct PendingDeletions {
 impl PendingDeletions {
     const FILE: &'static str = "deletions.json";
 
-    /// The queued deletions for `identity`, under `parent`.
+    /// The queued deletions for `identity`, under `parent/PendingDeletions`.
     pub fn new(identity: &str, parent: &Path) -> Result<Self> {
-        Ok(Self { directory: journal_directory(parent, identity)? })
+        Ok(Self { directory: journal_directory(&parent.join("PendingDeletions"), identity)? })
     }
 
     /// The paths waiting to be deleted, sorted.
@@ -455,9 +455,9 @@ pub struct PendingConflicts {
 }
 
 impl PendingConflicts {
-    /// The clashes for `identity`, under `parent`.
+    /// The clashes for `identity`, under `parent/PendingConflicts`.
     pub fn new(identity: &str, parent: &Path) -> Result<Self> {
-        Ok(Self { directory: journal_directory(parent, identity)? })
+        Ok(Self { directory: journal_directory(&parent.join("PendingConflicts"), identity)? })
     }
 
     /// The paths with a clash.
@@ -568,9 +568,9 @@ impl SyncLog {
     pub const LIMIT: usize = 300;
     const FILE: &'static str = "events.json";
 
-    /// The log for `identity`, under `parent`.
+    /// The log for `identity`, under `parent/SyncLog`.
     pub fn new(identity: &str, parent: &Path) -> Result<Self> {
-        Ok(Self { directory: journal_directory(parent, identity)? })
+        Ok(Self { directory: journal_directory(&parent.join("SyncLog"), identity)? })
     }
 
     /// Every kept event, newest first.
@@ -599,7 +599,7 @@ impl SyncLog {
             return Ok(());
         }
         let mut combined = events.to_vec();
-        combined.sort_by(|a, b| b.at.cmp(&a.at));
+        combined.sort_by_key(|e| std::cmp::Reverse(e.at));
         combined.extend(self.events());
         combined.truncate(Self::LIMIT);
         self.write(&combined)
@@ -681,9 +681,9 @@ impl NoteHistory {
     /// Versions kept per note.
     pub const KEEP: usize = 10;
 
-    /// The history for `identity`, under `parent`.
+    /// The history for `identity`, under `parent/NoteHistory`.
     pub fn new(identity: &str, parent: &Path) -> Result<Self> {
-        Ok(Self { directory: journal_directory(parent, identity)? })
+        Ok(Self { directory: journal_directory(&parent.join("NoteHistory"), identity)? })
     }
 
     /// Keeps `text` as a version of `path`, unless it is empty or the same as
@@ -732,7 +732,7 @@ impl NoteHistory {
                 })
             })
             .collect();
-        versions.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+        versions.sort_by_key(|v| std::cmp::Reverse(v.saved_at));
         versions
     }
 
@@ -858,7 +858,7 @@ impl EditorDrafts {
                 Some((stored.key, stored.draft))
             })
             .collect();
-        drafts.sort_by(|a, b| b.1.saved_at.cmp(&a.1.saved_at));
+        drafts.sort_by_key(|d| std::cmp::Reverse(d.1.saved_at));
         drafts
     }
 
