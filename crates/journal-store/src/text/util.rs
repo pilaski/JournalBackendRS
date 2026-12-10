@@ -62,7 +62,55 @@ pub fn eq_ignoring_case(a: &str, b: &str) -> bool {
 /// Orders two names the way Finder does (`localizedStandardCompare`): case
 /// insensitive, with runs of digits compared by value, so `Day 2` sorts
 /// before `Day 10`.
+///
+/// With the `icu` feature this is the Unicode Collation Algorithm (CLDR root
+/// order, accents after base letters, numbers by value), which also orders
+/// names in other scripts and with punctuation as people expect. Without it,
+/// names are compared by their folded code points, which agrees for most
+/// Latin-script names.
 pub fn standard_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    #[cfg(feature = "icu")]
+    {
+        collation::compare(a, b)
+    }
+    #[cfg(not(feature = "icu"))]
+    {
+        folded_compare(a, b)
+    }
+}
+
+/// The ICU4X collator behind [`standard_compare`].
+#[cfg(feature = "icu")]
+mod collation {
+    use std::sync::OnceLock;
+
+    use icu_collator::options::{CollatorOptions, Strength};
+    use icu_collator::preferences::CollationNumericOrdering;
+    use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
+
+    /// One collator for the process: building it reads the compiled data.
+    static COLLATOR: OnceLock<Option<CollatorBorrowed<'static>>> = OnceLock::new();
+
+    pub(super) fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+        let collator = COLLATOR.get_or_init(|| {
+            let mut preferences = CollatorPreferences::default();
+            preferences.numeric_ordering = Some(CollationNumericOrdering::True);
+            let mut options = CollatorOptions::default();
+            // Base letters and accents count; case does not.
+            options.strength = Some(Strength::Secondary);
+            Collator::try_new(preferences, options).ok()
+        });
+        match collator {
+            Some(collator) => collator.compare(a, b),
+            // The compiled data is part of the binary; this cannot fail in
+            // practice, but sorting must not panic.
+            None => super::folded_compare(a, b),
+        }
+    }
+}
+
+/// [`standard_compare`] without ICU: folded code points, numbers by value.
+fn folded_compare(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (a, b) = (fold(a), fold(b));
     let (mut left, mut right) = (a.chars().peekable(), b.chars().peekable());
@@ -174,6 +222,14 @@ mod tests {
         assert_eq!(standard_compare("Day 2", "day 10"), Less);
         assert_eq!(standard_compare("b", "A"), Greater);
         assert_eq!(standard_compare("x", "X"), Equal);
+    }
+
+    #[test]
+    fn standard_compare_keeps_accented_letters_with_their_base_letter() {
+        use std::cmp::Ordering::*;
+        assert_eq!(standard_compare("Äpfel", "Birnen"), Less);
+        assert_eq!(standard_compare("Ölbaum", "Pflaume"), Less);
+        assert_eq!(standard_compare("Page 9", "page 10"), Less);
     }
 
     #[test]

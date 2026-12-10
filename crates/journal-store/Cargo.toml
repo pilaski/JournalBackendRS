@@ -7,6 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Orders names with the Unicode Collation Algorithm (ICU4X, CLDR root order,
+# numbers by value), as Foundation's `localizedStandardCompare` does, instead
+# of the built-in approximation (folded code points, numbers by value).
+# Adds ICU4X's compiled collation data to the binary and needs Rust 1.88.
+icu = ["dep:icu_collator"]
+
 [dependencies]
 tracing.workspace = true
 async-trait.workspace = true
@@ -23,6 +30,7 @@ unicode-segmentation.workspace = true
 url.workspace = true
 uuid.workspace = true
 flate2 = "1"
+icu_collator = { version = "2.4.1", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
