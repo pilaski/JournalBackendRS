@@ -1,6 +1,7 @@
-//! End-to-end tests of the WebDAV backend against an in-memory server.
+//! End-to-end tests of the WebDAV backend against a real WebDAV server
+//! (`dav-server`, serving a temporary folder; see `dav_server/mod.rs`).
 
-mod mock_server;
+mod dav_server;
 
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use journal_store::backend::{ConflictChoice, SecretRef, WaitingKind};
 use journal_store::configuration::{InMemorySecretStore, SecretStore};
 use journal_store::{CalendarDate, EntryId, JournalBackend, JournalStoreError, SaveIntent};
 use journal_store_webdav::{WebDavBackend, WebDavOptions};
-use mock_server::MockServer;
+use dav_server::DavServer;
 
 const DAY: &str = "/dav/Journal/2026-09-09.md";
 
@@ -16,7 +17,7 @@ fn day() -> CalendarDate {
     CalendarDate::new(2026, 9, 9)
 }
 
-fn backend(server: &MockServer, local: Option<&std::path::Path>) -> WebDavBackend {
+fn backend(server: &DavServer, local: Option<&std::path::Path>) -> WebDavBackend {
     let secrets = Arc::new(InMemorySecretStore::default());
     let password = SecretRef::new("pw");
     secrets.set_secret(Some("secret"), &password).unwrap();
@@ -28,7 +29,7 @@ fn backend(server: &MockServer, local: Option<&std::path::Path>) -> WebDavBacken
 
 #[tokio::test]
 async fn refuses_plain_http_unless_allowed() {
-    let server = MockServer::start().await;
+    let server = DavServer::start().await;
     let secrets = Arc::new(InMemorySecretStore::default());
     let options = WebDavOptions::new(format!("{}/dav/Journal", server.address).parse().unwrap(), "me", SecretRef::new("pw"));
     let backend = WebDavBackend::new(options, secrets);
@@ -37,13 +38,13 @@ async fn refuses_plain_http_unless_allowed() {
 
 #[tokio::test]
 async fn creates_lists_reads_writes_and_deletes() {
-    let server = MockServer::start().await;
+    let server = DavServer::start().await;
     let backend = backend(&server, None);
     backend.open().await.unwrap();
-    assert!(server.store.lock().unwrap().folders.contains("/dav/Journal"));
+    assert!(server.has_folder("/dav/Journal/"));
 
     let created = backend.create(day(), "# Hello\n").await.unwrap();
-    assert_eq!(server.store.lock().unwrap().text(DAY).as_deref(), Some("# Hello\n"));
+    assert_eq!(server.text(DAY).as_deref(), Some("# Hello\n"));
     assert!(matches!(backend.create(day(), "again").await, Err(JournalStoreError::EntryAlreadyExists(_))));
 
     let summaries = backend.summaries().await.unwrap();
@@ -52,15 +53,15 @@ async fn creates_lists_reads_writes_and_deletes() {
     assert_eq!(read.text, "# Hello\n");
 
     backend.write("# Changed\n", &created.id, read.metadata.revision.as_ref(), SaveIntent::Commit).await.unwrap();
-    assert_eq!(server.store.lock().unwrap().text(DAY).as_deref(), Some("# Changed\n"));
+    assert_eq!(server.text(DAY).as_deref(), Some("# Changed\n"));
 
     backend.delete(&created.id).await.unwrap();
-    assert!(server.store.lock().unwrap().text(DAY).is_none());
+    assert!(server.text(DAY).is_none());
 }
 
 #[tokio::test]
 async fn a_stale_write_is_kept_as_a_clash_for_the_user() {
-    let server = MockServer::start().await;
+    let server = DavServer::start().await;
     let local = tempfile::tempdir().unwrap();
     let backend = backend(&server, Some(local.path()));
     backend.open().await.unwrap();
@@ -68,7 +69,7 @@ async fn a_stale_write_is_kept_as_a_clash_for_the_user() {
     let quoted = backend.entry(&created.id).await.unwrap().metadata.revision;
 
     // Another device changes the day.
-    server.store.lock().unwrap().put(DAY, b"Theirs\n");
+    server.put(DAY, b"Theirs\n");
 
     let result = backend.write("Mine after\n", &created.id, quoted.as_ref(), SaveIntent::Commit).await;
     assert!(matches!(result, Err(JournalStoreError::Conflict { .. })), "{result:?}");
@@ -80,12 +81,12 @@ async fn a_stale_write_is_kept_as_a_clash_for_the_user() {
 
     syncing.resolve(&conflicts[0].path, ConflictChoice::Mine).await.unwrap();
     assert!(syncing.conflicts().await.is_empty());
-    assert_eq!(server.store.lock().unwrap().text(DAY).as_deref(), Some("Mine after\n"));
+    assert_eq!(server.text(DAY).as_deref(), Some("Mine after\n"));
 }
 
 #[tokio::test]
 async fn holds_writes_while_the_server_is_away_and_sends_them_on_sync() {
-    let server = MockServer::start().await;
+    let server = DavServer::start().await;
     let local = tempfile::tempdir().unwrap();
     let first = backend(&server, Some(local.path()));
     first.open().await.unwrap();
@@ -113,18 +114,18 @@ async fn holds_writes_while_the_server_is_away_and_sends_them_on_sync() {
     server.restart().await;
     // (Reconnecting already sends what waits, before sync counts sends.)
     syncing.sync().await.unwrap();
-    assert_eq!(server.store.lock().unwrap().text(DAY).as_deref(), Some("Offline\n"));
+    assert_eq!(server.text(DAY).as_deref(), Some("Offline\n"));
     assert!(second.as_background_sending().unwrap().waiting_changes().await.is_empty());
 }
 
 #[tokio::test]
 async fn sync_fetches_new_files_and_prunes_gone_ones() {
-    let server = MockServer::start().await;
+    let server = DavServer::start().await;
     let local = tempfile::tempdir().unwrap();
     let backend = backend(&server, Some(local.path()));
     backend.open().await.unwrap();
-    server.store.lock().unwrap().put("/dav/Journal/2026-09-10.md", b"From elsewhere\n");
-    server.store.lock().unwrap().put("/dav/Journal/Recipes.md", b"# Recipes\n");
+    server.put("/dav/Journal/2026-09-10.md", b"From elsewhere\n");
+    server.put("/dav/Journal/Recipes.md", b"# Recipes\n");
 
     let syncing = backend.as_syncing_store().unwrap();
     let report = syncing.sync().await.unwrap();
@@ -132,7 +133,7 @@ async fn sync_fetches_new_files_and_prunes_gone_ones() {
     let held = syncing.held_files().await;
     assert_eq!(held.len(), 2, "{held:?}");
 
-    server.store.lock().unwrap().files.remove("/dav/Journal/Recipes.md");
+    server.remove("/dav/Journal/Recipes.md");
     let report = syncing.sync().await.unwrap();
     assert_eq!(report.pruned, 1);
     let pages = backend.as_page_store().unwrap().pages().await.unwrap();
@@ -141,7 +142,7 @@ async fn sync_fetches_new_files_and_prunes_gone_ones() {
 
 #[tokio::test]
 async fn stores_attachments_in_the_resources_folder() {
-    let server = MockServer::start().await;
+    let server = DavServer::start().await;
     let backend = backend(&server, None);
     backend.open().await.unwrap();
     let attachments = backend.as_attachment_store().unwrap();
