@@ -138,7 +138,13 @@ impl WebDavClient {
 }
 
 async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-    request.send().await.map_err(translate)
+    let response = request.send().await.map_err(|error| {
+        tracing::debug!(%error, "WebDAV request failed");
+        translate(error)
+    })?;
+    // Only the method, path and status: never headers (credentials).
+    tracing::trace!(path = response.url().path(), status = response.status().as_u16(), "WebDAV response");
+    Ok(response)
 }
 
 /// A transport error as a journal error: connection trouble is

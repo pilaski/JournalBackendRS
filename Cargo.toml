@@ -34,3 +34,4 @@ unicode-segmentation = "1"
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
+tracing = "0.1"

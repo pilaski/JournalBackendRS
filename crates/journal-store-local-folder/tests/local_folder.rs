@@ -130,3 +130,28 @@ async fn reports_changes_made_elsewhere_but_not_its_own() {
     assert_eq!(change, BackendChange::ListInvalidated);
     backend.close().await;
 }
+
+/// With file-system events, a change elsewhere is reported long before the
+/// timer would look (here: an hour).
+#[cfg(feature = "watch")]
+#[tokio::test(flavor = "multi_thread")]
+async fn file_system_events_wake_a_look() {
+    use journal_store::backend::{AttachmentLocation, FlatDatedLayout, FolderReference};
+
+    let folder = tempfile::tempdir().unwrap();
+    let backend = LocalFolderBackend::with_options(
+        FolderReference::from_path(folder.path()).unwrap(),
+        AttachmentLocation::default(),
+        FlatDatedLayout::default(),
+        Duration::from_secs(3600),
+    );
+    backend.open().await.unwrap();
+    let mut changes = backend.changes().await;
+    // Let the watcher start before the change it should see.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    fs::write(folder.path().join("2026-09-10.md"), "theirs").unwrap();
+    let change = tokio::time::timeout(Duration::from_secs(5), changes.next()).await.expect("reported by an event").unwrap();
+    assert_eq!(change, BackendChange::EntryChanged(journal_store::EntryId::new("2026-09-10")));
+    backend.close().await;
+}

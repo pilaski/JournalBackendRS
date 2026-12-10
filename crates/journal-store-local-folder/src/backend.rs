@@ -61,8 +61,11 @@ pub(crate) struct State {
 }
 
 impl LocalFolderBackend {
-    /// How often the folder is looked at for changes, by default. The Swift
-    /// version uses file-system events on Apple platforms and this same
+    /// How often the folder is looked at for changes, by default, when no
+    /// file-system events can be had (the `watch` feature is off, or the
+    /// platform refuses to watch this folder). With events, a look follows
+    /// each change and the timer only runs once a minute as a safety net.
+    /// The Swift version does the same: events on Apple platforms, this same
     /// five-second look everywhere else.
     pub const DEFAULT_LOOK_INTERVAL: Duration = Duration::from_secs(5);
 

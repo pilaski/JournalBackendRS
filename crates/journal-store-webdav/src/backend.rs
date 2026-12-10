@@ -681,8 +681,11 @@ impl WebDavBackend {
             }
         }
         if let Some(mirror) = self.mirror() {
-            let _ = mirror.store(&data, path, revision.as_deref(), Some(stamped));
+            if let Err(error) = mirror.store(&data, path, revision.as_deref(), Some(stamped)) {
+                tracing::warn!(%error, path, "could not update the offline copy after sending");
+            }
         }
+        tracing::debug!(path, "sent to the server");
         if self.pending_data(path).as_deref() == Some(&data[..]) {
             self.release(path);
         }

@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tracing.workspace = true
 journal-store = { path = "../journal-store" }
 async-trait.workspace = true
 chrono.workspace = true

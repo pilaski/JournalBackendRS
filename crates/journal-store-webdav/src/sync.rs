@@ -76,8 +76,18 @@ impl WebDavBackend {
             let _ = mirror.record_sync(Utc::now());
         }
         if let Some(log) = &self.inner.log {
-            let _ = log.append(&events);
+            if let Err(error) = log.append(&events) {
+                tracing::warn!(%error, "could not append to the sync log");
+            }
         }
+        tracing::info!(
+            sent = report.sent,
+            fetched = report.fetched,
+            deleted = report.deleted,
+            pruned = report.pruned,
+            conflicted = report.conflicted,
+            "WebDAV sync finished"
+        );
         Ok(report)
     }
 

@@ -305,8 +305,8 @@ impl JournalLibrary {
         }
         state.journals = plan.journals;
         state.providers = plan.providers;
-        let _ = self.configuration.save_providers(&state.providers);
-        let _ = self.configuration.save_journals(&state.journals);
+        note_failure(self.configuration.save_providers(&state.providers), "could not save the providers");
+        note_failure(self.configuration.save_journals(&state.journals), "could not save the journal list");
     }
 
     // MARK: Opening
@@ -366,8 +366,11 @@ impl JournalLibrary {
     async fn activate_now(&self, journal: BackendDescriptor, remember: bool) -> Result<()> {
         // Open the new journal first, with nothing locked: entries of the
         // journal open now can still be read and saved meanwhile.
+        tracing::info!(journal = %journal.id, kind = %journal.kind, "opening journal");
         let mut candidate = self.make_backend(&journal)?;
-        let mut opened = candidate.open().await?;
+        let mut opened = candidate.open().await.inspect_err(|error| {
+            tracing::warn!(%error, journal = %journal.id, "could not open journal");
+        })?;
         let sends_in_the_background = self.state().sends_in_the_background;
         if let Some(sending) = candidate.as_background_sending() {
             sending.set_sends_in_the_background(sends_in_the_background).await;
@@ -401,7 +404,7 @@ impl JournalLibrary {
                 let ours = JournalSettings::describing(&settled, schema.as_ref());
                 if !ours.is_default() {
                     if let Some(store) = candidate.as_journal_settings_store() {
-                        let _ = store.write_journal_settings(&ours).await;
+                        note_failure(store.write_journal_settings(&ours).await, "could not write the journal's settings file");
                     }
                 }
             }
@@ -423,7 +426,7 @@ impl JournalLibrary {
             let previous = state.backend.replace(candidate.clone());
             let leaving = state.descriptor.as_ref().map(|d| d.id).filter(|id| *id != settled.id);
             if let (Some(id), true) = (leaving, state.digests_unsaved) {
-                let _ = self.configuration.save_digests(&state.digests, &id);
+                note_failure(self.configuration.save_digests(&state.digests, &id), "could not save the preview cache");
             }
             if let Some(task) = state.change_forwarding.take() {
                 task.abort();
@@ -452,7 +455,7 @@ impl JournalLibrary {
             previous.close().await;
         }
         if leaving.is_some() && self.state().system_indexing.indexes_anything() {
-            let _ = self.index.purge().await;
+            note_failure(self.index.purge().await, "could not clear the search index");
         }
         self.refresh().await?;
         Ok(())
@@ -500,7 +503,7 @@ impl JournalLibrary {
                 task.abort();
             }
             if let (Some(id), true) = (state.descriptor.as_ref().map(|d| d.id), state.digests_unsaved) {
-                let _ = self.configuration.save_digests(&state.digests, &id);
+                note_failure(self.configuration.save_digests(&state.digests, &id), "could not save the preview cache");
             }
             state.generation += 1;
             state.descriptor = None;
@@ -570,7 +573,7 @@ impl JournalLibrary {
         if let Some(open) = open {
             if let Some(store) = open.backend.as_journal_settings_store() {
                 let ours = JournalSettings::describing(&journal, self.registry.schema(&journal.kind).as_ref());
-                let _ = store.write_journal_settings(&ours).await;
+                note_failure(store.write_journal_settings(&ours).await, "could not write the journal's settings file");
             }
             return self.activate_now(journal, true).await;
         }
@@ -607,7 +610,7 @@ impl JournalLibrary {
             self.configuration.save_journals(&state.journals)?;
             (state.descriptor.as_ref().map(|d| d.id) == Some(id), state.journals.first().cloned())
         };
-        let _ = self.configuration.save_digests(&EntryDigestCache::default(), &id);
+        note_failure(self.configuration.save_digests(&EntryDigestCache::default(), &id), "could not save the preview cache");
         if !was_open {
             return Ok(self.active_descriptor());
         }
@@ -691,7 +694,7 @@ impl JournalLibrary {
             let ids: Vec<EntryId> = state.summaries.iter().map(|s| s.id.clone()).collect();
             state.digests.prune(ids.iter());
             if state.digests_unsaved || state.digests != before {
-                let _ = self.configuration.save_digests(&state.digests, &id);
+                note_failure(self.configuration.save_digests(&state.digests, &id), "could not save the preview cache");
                 state.digests_unsaved = false;
             }
         }
@@ -749,7 +752,7 @@ impl JournalLibrary {
             }
         }
         if let Some(id) = open.journal {
-            let _ = self.configuration.save_digests(&state.digests, &id);
+            note_failure(self.configuration.save_digests(&state.digests, &id), "could not save the preview cache");
         }
         filled
     }
@@ -785,7 +788,7 @@ impl JournalLibrary {
             }
             Err(error) => return Err(error),
         };
-        let _ = self.refresh().await;
+        note_failure(self.refresh().await, "could not refresh the entry list");
         Ok(created)
     }
 
@@ -814,7 +817,7 @@ impl JournalLibrary {
                 history.record(text, &history_key(id), HistoryReason::Saved, Utc::now());
             }
             if let (true, Some(summary)) = (indexing.indexes_anything(), summary) {
-                let _ = self.index.update(&summary, Some(text), indexing).await;
+                note_failure(self.index.update(&summary, Some(text), indexing).await, "could not update the search index");
             }
         }
         Ok(metadata)
@@ -834,7 +837,7 @@ impl JournalLibrary {
             date
         };
         if let Some(date) = date {
-            let _ = self.index.remove(date).await;
+            note_failure(self.index.remove(date).await, "could not remove from the search index");
         }
         Ok(())
     }
@@ -943,6 +946,7 @@ impl JournalLibrary {
             let mut runs = self.sync_runs.lock().unwrap_or_else(|p| p.into_inner());
             if runs.started > asked_at {
                 if let Some(last) = runs.last.clone() {
+                    tracing::debug!("sync merged into one that started after it was asked for");
                     return last;
                 }
             }
@@ -962,7 +966,7 @@ impl JournalLibrary {
         if let (Some(id), Some(store)) = (open.journal, open.backend.as_journal_settings_store()) {
             let stated = store.journal_settings().await;
             if let Some(written) = self.reconcile_look(id, stated) {
-                let _ = store.write_journal_settings(&written).await;
+                note_failure(store.write_journal_settings(&written).await, "could not write the journal's settings file");
             }
         }
         if open.backend.as_syncing_store().is_none() || report.fetched > 0 || report.sent > 0 {
@@ -1000,10 +1004,10 @@ impl JournalLibrary {
             }
             if adopted != current {
                 state.journals[index] = adopted.clone();
-                let _ = self.configuration.save_journals(&state.journals);
+                note_failure(self.configuration.save_journals(&state.journals), "could not save the journal list");
                 if state.descriptor.as_ref().map(|d| d.id) == Some(id) {
                     state.descriptor = Some(adopted.clone());
-                    let _ = self.configuration.save_active_descriptor(Some(&adopted));
+                    note_failure(self.configuration.save_active_descriptor(Some(&adopted)), "could not remember the open journal");
                 }
             }
         }
@@ -1084,7 +1088,7 @@ impl JournalLibrary {
             }
         }
         store.resolve(path, choice).await?;
-        let _ = self.refresh().await;
+        note_failure(self.refresh().await, "could not refresh the entry list");
         Ok(())
     }
 
@@ -1219,4 +1223,13 @@ fn history_key_for_path(path: &str) -> String {
         }
     }
     path.to_owned()
+}
+
+/// Logs a failure the library carries on without: a cache or index not
+/// updated, a settings file not written. The Swift version drops these with
+/// `try?`; here they at least reach the app's `tracing` subscriber.
+fn note_failure<T, E: std::fmt::Display>(result: std::result::Result<T, E>, what: &str) {
+    if let Err(error) = result {
+        tracing::warn!(%error, "{what}");
+    }
 }

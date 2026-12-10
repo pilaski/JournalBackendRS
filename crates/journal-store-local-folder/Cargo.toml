@@ -3,9 +3,16 @@ name = "journal-store-local-folder"
 description = "A journal backend for a folder on this device."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# notify (the default `watch` feature) needs a newer compiler than the core.
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
+
+[features]
+default = ["watch"]
+# Wake on the platform's file-system events (FSEvents, inotify,
+# ReadDirectoryChangesW) instead of only looking on a timer.
+watch = ["dep:notify"]
 
 [dependencies]
 journal-store = { path = "../journal-store" }
@@ -14,6 +21,8 @@ chrono.workspace = true
 futures.workspace = true
 tokio.workspace = true
 url.workspace = true
+tracing.workspace = true
+notify = { version = "8.2.2", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
