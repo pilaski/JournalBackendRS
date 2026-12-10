@@ -193,7 +193,7 @@ async fn goes_through_the_platforms_folder_access() {
             self.reads.fetch_add(1, Ordering::SeqCst);
             read(path)
         }
-        fn coordinate_writing(&self, path: &Path, write: FileOperation<'_>) -> journal_store::Result<()> {
+        fn coordinate_writing(&self, path: &Path, _deleting: bool, write: FileOperation<'_>) -> journal_store::Result<()> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             write(path)
         }

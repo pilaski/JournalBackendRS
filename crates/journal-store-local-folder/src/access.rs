@@ -72,9 +72,10 @@ pub trait FolderAccess: Send + Sync {
         read(path)
     }
 
-    /// Runs `write` on `path` (a replacement or a deletion) so no other
-    /// process reads or writes it meanwhile.
-    fn coordinate_writing(&self, path: &Path, write: FileOperation<'_>) -> Result<()> {
+    /// Runs `write` on `path` so no other process reads or writes it
+    /// meanwhile. `deleting` says the write removes the file (rather than
+    /// replacing its content).
+    fn coordinate_writing(&self, path: &Path, _deleting: bool, write: FileOperation<'_>) -> Result<()> {
         write(path)
     }
 }

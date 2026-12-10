@@ -1,0 +1,22 @@
+[package]
+name = "journal-store-apple"
+description = "Apple platform integration for the journal store: security-scoped bookmarks, file coordination, iCloud downloads and Spotlight."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Everything is Apple-only; on other platforms the crate is empty, so a
+# workspace build or an app's cross-platform dependency list is unaffected.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+journal-store = { path = "../journal-store" }
+journal-store-local-folder = { path = "../journal-store-local-folder", default-features = false }
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDate", "NSError", "NSEnumerator", "NSFileCoordinator", "NSFileManager", "NSFilePresenter", "NSString", "NSURL"] }
+objc2-core-spotlight = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-uniform-type-identifiers", "CSSearchableIndex", "CSSearchableItem", "CSSearchableItemAttributeSet", "CSSearchableItemAttributeSet_General", "CSSearchableItemAttributeSet_Documents", "CSSearchableItemAttributeSet_Media", "CSSearchQuery"] }
+objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType", "UTCoreTypes"] }

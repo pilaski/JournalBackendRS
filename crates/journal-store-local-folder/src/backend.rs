@@ -185,12 +185,12 @@ impl Inner {
     /// Writes `data` to `path` as [`write_atomically`](Self::write_atomically)
     /// does, coordinated with other processes.
     pub fn coordinated_write(&self, data: &[u8], path: &Path) -> Result<()> {
-        self.access.coordinate_writing(path, &mut |target| Self::write_atomically(data, target))
+        self.access.coordinate_writing(path, false, &mut |target| Self::write_atomically(data, target))
     }
 
     /// Removes `path` (if it is there), coordinated with other processes.
     pub fn coordinated_remove(&self, path: &Path) -> Result<()> {
-        self.access.coordinate_writing(path, &mut |target| match fs::remove_file(target) {
+        self.access.coordinate_writing(path, true, &mut |target| match fs::remove_file(target) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(JournalStoreError::storage(error.to_string())),

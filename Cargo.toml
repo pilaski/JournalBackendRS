@@ -11,6 +11,7 @@ members = [
     "crates/journal-store-webdav",
     "crates/journal-store-keyring",
     "crates/journal-store-tantivy",
+    "crates/journal-store-apple",
 ]
 
 [workspace.package]
