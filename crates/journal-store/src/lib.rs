@@ -28,6 +28,7 @@
 pub mod backend;
 pub mod configuration;
 pub mod model;
+pub mod library;
 pub mod search;
 pub mod swift_json;
 pub mod text;

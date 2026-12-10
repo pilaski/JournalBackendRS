@@ -49,6 +49,21 @@ impl EntryDigest {
     /// read rather than the listing's.
     pub const CURRENT_READING_VERSION: u32 = 4;
 
+    /// A digest of an entry that could not be read, or has nothing to show:
+    /// no preview, no timed notes (but *known* to have none, so it counts as
+    /// current and is not read again until its revision moves).
+    pub fn unreadable(revision: Option<EntryRevision>) -> Self {
+        Self {
+            revision,
+            title: None,
+            excerpt: None,
+            tags: Vec::new(),
+            linked_dates: Vec::new(),
+            timed_entries: Some(TimedEntries::default()),
+            reading_version: Some(Self::CURRENT_READING_VERSION),
+        }
+    }
+
     /// Reads an entry's text the way a backend that can afford to would: the
     /// same passes `LocalFolderBackend::summaries` makes, so a local journal
     /// and a remote one cannot show different things for the same file.

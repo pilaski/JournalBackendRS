@@ -133,6 +133,24 @@ pub trait EntryIndex: Send + Sync {
     async fn search(&self, text: &str) -> Result<Option<Vec<CalendarDate>>>;
 }
 
+/// A shared index is an index, so one can be handed around as
+/// `Arc<dyn EntryIndex>`.
+#[async_trait]
+impl<T: EntryIndex + ?Sized> EntryIndex for std::sync::Arc<T> {
+    async fn index(&self, payloads: Vec<IndexPayload>) -> Result<()> {
+        (**self).index(payloads).await
+    }
+    async fn remove(&self, identifiers: Vec<String>) -> Result<()> {
+        (**self).remove(identifiers).await
+    }
+    async fn remove_all(&self) -> Result<()> {
+        (**self).remove_all().await
+    }
+    async fn search(&self, text: &str) -> Result<Option<Vec<CalendarDate>>> {
+        (**self).search(text).await
+    }
+}
+
 /// An index that keeps nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoEntryIndex;
