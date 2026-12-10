@@ -9,11 +9,29 @@
 //!
 //! # Concurrency
 //!
-//! The Swift `JournalLibrary` is an `actor`. Here every call takes the
-//! library's (async) lock for its whole duration, so calls are serialised
-//! the same way -- without the actor's re-entrancy at suspension points,
-//! which makes the state easier to reason about but means a long call (a
-//! sync over a slow network) holds others back until it finishes.
+//! The Swift `JournalLibrary` is an `actor`: calls take turns, but an actor
+//! lets the next call in whenever the current one waits (for the disk, for
+//! the network). A slow sync therefore never holds up a save. This library
+//! works the same way:
+//!
+//! - Its state sits behind a [`std::sync::Mutex`] that is only ever held for
+//!   a moment and **never across an `await`**. A call copies out what it
+//!   needs (usually the open backend), does its slow work unlocked, and
+//!   locks again to store the outcome.
+//! - Every opening of a journal bumps a *generation*. A call that started
+//!   on one journal and finishes after the user switched to another sees
+//!   the generation moved and drops its outcome instead of mixing the two
+//!   journals up -- the Swift library's `guard descriptor?.id == opened`.
+//! - Opening, switching, closing and removing journals take turns on a
+//!   separate async lock, so two switches never interleave. Reading and
+//!   writing entries never take it.
+//! - Overlapping syncs are merged: a sync asked for while another runs
+//!   waits for it, then runs once more only if nothing started after it
+//!   asked (see [`JournalLibrary::sync`]).
+//!
+//! Two saves of the same entry may still overlap; the backend decides, and
+//! both backends here quote revisions, so the later one is refused rather
+//! than silently lost.
 //!
 //! # Not ported
 //!
@@ -25,26 +43,28 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::Utc;
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::backend::local_store::{HistoryReason, HistoryVersion, NoteHistory, SyncEvent};
 use crate::backend::{
-    AttachmentOwner, AttachmentReference, BackendCapabilities, BackendChange, BackendDescriptor, BackendKindInfo,
-    BackendRegistry, BackendSettings, ConflictChoice, EntryQuery, HeldFile, JournalBackend, JournalSettings,
+    storage_provider_migration, AttachmentOwner, AttachmentReference, BackendCapabilities, BackendChange, BackendDescriptor,
+    BackendKindInfo, BackendRegistry, BackendSettings, ConflictChoice, EntryQuery, HeldFile, JournalBackend, JournalSettings,
     RepositoryManifest, SaveIntent, StorageFolderListing, StorageProvider, SyncConflict, SyncReport, SyncState,
-    storage_provider_migration,
 };
 use crate::configuration::BackendConfigurationStore;
 use crate::search::{EntryIndex, IndexCoordinator, NoEntryIndex, SystemIndexing};
 use crate::text::{entry_tags, EntryLink, EntryPreview, TimedEntries};
-use crate::{CalendarDate, EntryDigest, EntryDigestCache, EntryId, EntryMetadata, EntryRevision, EntrySummary, JournalEntry, JournalStoreError, Result};
+use crate::{
+    CalendarDate, EntryDigest, EntryDigestCache, EntryId, EntryMetadata, EntryRevision, EntrySummary, JournalEntry,
+    JournalStoreError, Result,
+};
 
 /// Why the last-open journal was not the one opened at launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,11 +94,13 @@ impl Default for LibraryOptions {
     }
 }
 
-/// The library's state, behind its lock.
+/// The library's state. Locked only briefly, never across an `await`.
 #[derive(Default)]
 struct State {
     backend: Option<Arc<dyn JournalBackend>>,
     descriptor: Option<BackendDescriptor>,
+    /// Bumped whenever a journal is opened or closed.
+    generation: u64,
     opened_capabilities: Option<BackendCapabilities>,
     repository: Option<RepositoryManifest>,
     journals: Vec<BackendDescriptor>,
@@ -95,6 +117,24 @@ struct State {
     change_forwarding: Option<JoinHandle<()>>,
 }
 
+/// The open journal, as a call copies it out of the state.
+#[derive(Clone)]
+struct Opened {
+    backend: Arc<dyn JournalBackend>,
+    generation: u64,
+    journal: Option<Uuid>,
+    capabilities: BackendCapabilities,
+}
+
+/// Bookkeeping that merges overlapping syncs.
+#[derive(Default)]
+struct SyncRuns {
+    /// How many syncs have started.
+    started: u64,
+    /// The outcome of the last one, for callers that waited on it.
+    last: Option<Result<SyncReport>>,
+}
+
 /// The journal, as the app sees it. See the [module documentation](self).
 pub struct JournalLibrary {
     registry: BackendRegistry,
@@ -104,6 +144,11 @@ pub struct JournalLibrary {
     today: Arc<dyn Fn() -> CalendarDate + Send + Sync>,
     changes: broadcast::Sender<BackendChange>,
     state: Mutex<State>,
+    /// Opening, switching, closing and removing journals take turns here.
+    switching: tokio::sync::Mutex<()>,
+    /// One sync at a time; see [`JournalLibrary::sync`].
+    syncing: tokio::sync::Mutex<()>,
+    sync_runs: Mutex<SyncRuns>,
 }
 
 impl JournalLibrary {
@@ -119,36 +164,54 @@ impl JournalLibrary {
             today: options.today,
             changes: broadcast::channel(64).0,
             state: Mutex::new(State { system_indexing, ..State::default() }),
+            switching: tokio::sync::Mutex::new(()),
+            syncing: tokio::sync::Mutex::new(()),
+            sync_runs: Mutex::new(SyncRuns::default()),
         }
+    }
+
+    /// The state, locked. Never hold the guard across an `await`.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The open journal, or `NotOpen`.
+    fn opened(&self) -> Result<Opened> {
+        let state = self.state();
+        let backend = state.backend.clone().ok_or(JournalStoreError::NotOpen)?;
+        Ok(Opened {
+            capabilities: state.opened_capabilities.unwrap_or_else(|| backend.capabilities()),
+            backend,
+            generation: state.generation,
+            journal: state.descriptor.as_ref().map(|d| d.id),
+        })
     }
 
     // MARK: Reading the state
 
     /// The open journal.
-    pub async fn active_descriptor(&self) -> Option<BackendDescriptor> {
-        self.state.lock().await.descriptor.clone()
+    pub fn active_descriptor(&self) -> Option<BackendDescriptor> {
+        self.state().descriptor.clone()
     }
 
     /// Every configured journal, in the order they are shown.
-    pub async fn configured_journals(&self) -> Vec<BackendDescriptor> {
-        self.state.lock().await.journals.clone()
+    pub fn configured_journals(&self) -> Vec<BackendDescriptor> {
+        self.state().journals.clone()
     }
 
     /// The storage accounts journals are kept in.
-    pub async fn providers(&self) -> Vec<StorageProvider> {
-        self.state.lock().await.providers.clone()
+    pub fn providers(&self) -> Vec<StorageProvider> {
+        self.state().providers.clone()
     }
 
     /// Whether a journal is open.
-    pub async fn is_open(&self) -> bool {
-        self.state.lock().await.backend.is_some()
+    pub fn is_open(&self) -> bool {
+        self.state().backend.is_some()
     }
 
     /// What the open journal can do.
-    pub async fn capabilities(&self) -> Option<BackendCapabilities> {
-        let state = self.state.lock().await;
-        let backend = state.backend.as_ref()?;
-        Some(state.opened_capabilities.unwrap_or_else(|| backend.capabilities()))
+    pub fn capabilities(&self) -> Option<BackendCapabilities> {
+        self.opened().ok().map(|o| o.capabilities)
     }
 
     /// The kinds of storage that can be configured.
@@ -157,18 +220,18 @@ impl JournalLibrary {
     }
 
     /// The open journal's summaries, newest first, as last refreshed.
-    pub async fn summaries(&self) -> Vec<EntrySummary> {
-        self.state.lock().await.summaries.clone()
+    pub fn summaries(&self) -> Vec<EntrySummary> {
+        self.state().summaries.clone()
     }
 
     /// The repository manifest the open journal's storage states.
-    pub async fn repository(&self) -> Option<RepositoryManifest> {
-        self.state.lock().await.repository.clone()
+    pub fn repository(&self) -> Option<RepositoryManifest> {
+        self.state().repository.clone()
     }
 
     /// Why launch opened another journal than the last one, if it did.
-    pub async fn launch_fallback(&self) -> Option<LaunchFallback> {
-        self.state.lock().await.launch_fallback.clone()
+    pub fn launch_fallback(&self) -> Option<LaunchFallback> {
+        self.state().launch_fallback.clone()
     }
 
     /// Changes made to the open journal elsewhere, for as long as the
@@ -189,17 +252,11 @@ impl JournalLibrary {
     // MARK: Storage providers
 
     /// A journal's full settings: its provider's composed with its own.
-    pub async fn effective_settings(&self, journal: &BackendDescriptor) -> BackendSettings {
-        let state = self.state.lock().await;
-        self.effective_settings_in(&state, journal)
-    }
-
-    fn effective_settings_in(&self, state: &State, journal: &BackendDescriptor) -> BackendSettings {
-        if let (Some(id), Some(path)) = (journal.provider_id, Some(journal.path.clone().unwrap_or_default())) {
-            if let Some(provider) = state.providers.iter().find(|p| p.id == id) {
-                if let Ok(composed) = self.registry.composed_settings(provider, &path, &journal.settings) {
-                    return composed;
-                }
+    pub fn effective_settings(&self, journal: &BackendDescriptor) -> BackendSettings {
+        let providers = self.state().providers.clone();
+        if let Some(provider) = journal.provider_id.and_then(|id| providers.iter().find(|p| p.id == id)) {
+            if let Ok(composed) = self.registry.composed_settings(provider, journal.path.as_deref().unwrap_or(""), &journal.settings) {
+                return composed;
             }
         }
         journal.settings.clone()
@@ -211,17 +268,20 @@ impl JournalLibrary {
     }
 
     /// Replaces the list of storage providers.
-    pub async fn set_providers(&self, providers: Vec<StorageProvider>) -> Result<()> {
+    pub fn set_providers(&self, providers: Vec<StorageProvider>) -> Result<()> {
         self.configuration.save_providers(&providers)?;
-        self.state.lock().await.providers = providers;
+        self.state().providers = providers;
         Ok(())
     }
 
-    fn make_backend(&self, state: &State, journal: &BackendDescriptor) -> Result<Arc<dyn JournalBackend>> {
-        if let Some(provider) = journal.provider_id.and_then(|id| state.providers.iter().find(|p| p.id == id)) {
-            return self.registry.make_backend_in_provider(provider, journal.path.as_deref().unwrap_or(""), &journal.settings);
+    fn make_backend(&self, journal: &BackendDescriptor) -> Result<Arc<dyn JournalBackend>> {
+        let provider = journal.provider_id.and_then(|id| self.state().providers.iter().find(|p| p.id == id).cloned());
+        match provider {
+            Some(provider) => {
+                self.registry.make_backend_in_provider(&provider, journal.path.as_deref().unwrap_or(""), &journal.settings)
+            }
+            None => self.registry.make_backend(journal),
         }
-        self.registry.make_backend(journal)
     }
 
     /// Moves journals that carry their account in their own settings onto
@@ -256,29 +316,32 @@ impl JournalLibrary {
     /// [`launch_fallback`](Self::launch_fallback). Returns whether a
     /// journal is open.
     pub async fn restore(&self) -> Result<bool> {
-        let mut state = self.state.lock().await;
-        state.journals = self.configuration.load_journals().unwrap_or_default();
-        state.providers = self.configuration.load_providers().unwrap_or_default();
-        self.migrate_to_providers_if_needed(&mut state);
+        let _turn = self.switching.lock().await;
         let saved = self.configuration.load_active_descriptor()?;
-        let chosen = match &saved {
-            Some(saved) if state.journals.iter().any(|j| j.id == saved.id) => {
-                state.journals.iter().find(|j| j.id == saved.id).cloned()
-            }
-            Some(saved) if state.journals.is_empty() => Some(saved.clone()),
-            _ => state.journals.first().cloned(),
+        let (chosen, journals) = {
+            let mut state = self.state();
+            state.journals = self.configuration.load_journals().unwrap_or_default();
+            state.providers = self.configuration.load_providers().unwrap_or_default();
+            self.migrate_to_providers_if_needed(&mut state);
+            let chosen = match &saved {
+                Some(saved) if state.journals.iter().any(|j| j.id == saved.id) => {
+                    state.journals.iter().find(|j| j.id == saved.id).cloned()
+                }
+                Some(saved) if state.journals.is_empty() => Some(saved.clone()),
+                _ => state.journals.first().cloned(),
+            };
+            state.launch_fallback = None;
+            (chosen, state.journals.clone())
         };
         let Some(chosen) = chosen else { return Ok(false) };
-        let is_settled = saved.as_ref() == Some(&chosen) && state.journals.contains(&chosen);
-        state.launch_fallback = None;
-        match self.activate_in(&mut state, chosen.clone(), !is_settled).await {
+        let is_settled = saved.as_ref() == Some(&chosen) && journals.contains(&chosen);
+        match self.activate_now(chosen.clone(), !is_settled).await {
             Ok(()) => Ok(true),
             Err(launch_error) if launch_error.is_transient() => {
-                let others: Vec<BackendDescriptor> = state.journals.iter().filter(|j| j.id != chosen.id).cloned().collect();
-                for other in others {
+                for other in journals.into_iter().filter(|j| j.id != chosen.id) {
                     let opened = other.id;
-                    if self.activate_in(&mut state, other, false).await.is_ok() {
-                        state.launch_fallback =
+                    if self.activate_now(other, false).await.is_ok() {
+                        self.state().launch_fallback =
                             Some(LaunchFallback { unreachable: chosen.id, opened, reason: launch_error.to_string() });
                         return Ok(true);
                     }
@@ -294,15 +357,20 @@ impl JournalLibrary {
     /// and is written if the journal has none. With `remember`, the journal
     /// is saved as the one to open next launch.
     pub async fn activate(&self, journal: BackendDescriptor, remember: bool) -> Result<()> {
-        let mut state = self.state.lock().await;
-        self.activate_in(&mut state, journal, remember).await
+        let _turn = self.switching.lock().await;
+        self.activate_now(journal, remember).await
     }
 
-    async fn activate_in(&self, state: &mut State, journal: BackendDescriptor, remember: bool) -> Result<()> {
-        let mut candidate = self.make_backend(state, &journal)?;
+    /// [`activate`](Self::activate), for a caller already holding the
+    /// switching turn.
+    async fn activate_now(&self, journal: BackendDescriptor, remember: bool) -> Result<()> {
+        // Open the new journal first, with nothing locked: entries of the
+        // journal open now can still be read and saved meanwhile.
+        let mut candidate = self.make_backend(&journal)?;
         let mut opened = candidate.open().await?;
+        let sends_in_the_background = self.state().sends_in_the_background;
         if let Some(sending) = candidate.as_background_sending() {
-            sending.set_sends_in_the_background(state.sends_in_the_background).await;
+            sending.set_sends_in_the_background(sends_in_the_background).await;
         }
         let mut settled = journal.clone();
         if let Some(updated) = &opened.updated_settings {
@@ -317,9 +385,9 @@ impl JournalLibrary {
             Some(Some(stated)) => {
                 let merged = stated.applied(&settled, schema.as_ref());
                 if merged.settings != settled.settings {
-                    // The journal says it is arranged differently: open it as
-                    // it says.
-                    let rebuilt = self.make_backend(state, &merged)?;
+                    // The journal says it is arranged differently: open it
+                    // as it says.
+                    let rebuilt = self.make_backend(&merged)?;
                     opened = rebuilt.open().await?;
                     candidate.close().await;
                     candidate = rebuilt;
@@ -339,49 +407,54 @@ impl JournalLibrary {
             }
             None => {}
         }
-
-        // Leave the previous journal.
-        let previous = state.backend.take();
-        let previous_id = state.descriptor.as_ref().map(|d| d.id);
-        if let Some(task) = state.change_forwarding.take() {
-            task.abort();
-        }
-        if let Some(previous) = previous {
-            // Send what it holds before closing (the Swift library parks a
-            // journal until its writes are out; here closing flushes).
-            previous.close().await;
-        }
-        if let Some(leaving) = previous_id.filter(|id| *id != settled.id) {
-            if state.digests_unsaved {
-                let _ = self.configuration.save_digests(&state.digests, &leaving);
-            }
-            if state.system_indexing.indexes_anything() {
-                let _ = self.index.purge().await;
-            }
-        }
-
-        state.repository = match candidate.as_repository_store() {
+        let repository = match candidate.as_repository_store() {
             Some(store) => store.repository_manifest().await,
             None => None,
         };
-        state.opened_capabilities = opened.capabilities;
-        state.backend = Some(candidate.clone());
-        state.descriptor = Some(settled.clone());
-        state.summaries.clear();
-        state.stale_rows.clear();
-        state.digests = self.configuration.load_digests(&settled.id);
-        state.digests_unsaved = false;
-        state.history = self
+        let history = self
             .history_directory
             .as_deref()
             .and_then(|dir| NoteHistory::new(&settled.id.as_hyphenated().to_string().to_uppercase(), dir).ok());
-        self.start_forwarding_changes(state, &candidate);
-        record(&mut state.journals, &settled);
-        if remember {
-            self.configuration.save_active_descriptor(Some(&settled))?;
-            self.configuration.save_journals(&state.journals)?;
+        let digests = self.configuration.load_digests(&settled.id);
+
+        // Swap, in one short critical section.
+        let (previous, leaving) = {
+            let mut state = self.state();
+            let previous = state.backend.replace(candidate.clone());
+            let leaving = state.descriptor.as_ref().map(|d| d.id).filter(|id| *id != settled.id);
+            if let (Some(id), true) = (leaving, state.digests_unsaved) {
+                let _ = self.configuration.save_digests(&state.digests, &id);
+            }
+            if let Some(task) = state.change_forwarding.take() {
+                task.abort();
+            }
+            state.generation += 1;
+            state.descriptor = Some(settled.clone());
+            state.opened_capabilities = opened.capabilities;
+            state.repository = repository;
+            state.summaries.clear();
+            state.stale_rows.clear();
+            state.digests = digests;
+            state.digests_unsaved = false;
+            state.history = history;
+            record(&mut state.journals, &settled);
+            if remember {
+                self.configuration.save_active_descriptor(Some(&settled))?;
+                self.configuration.save_journals(&state.journals)?;
+            }
+            self.start_forwarding_changes(&mut state, &candidate);
+            (previous, leaving)
+        };
+
+        // Leave the previous journal. Closing sends what it holds (the
+        // Swift library parks it until its writes are out).
+        if let Some(previous) = previous {
+            previous.close().await;
         }
-        self.refresh_in(state).await?;
+        if leaving.is_some() && self.state().system_indexing.indexes_anything() {
+            let _ = self.index.purge().await;
+        }
+        self.refresh().await?;
         Ok(())
     }
 
@@ -404,10 +477,7 @@ impl JournalLibrary {
     /// Opens `candidate` on its own, lists it and closes it: how many
     /// entries it holds. For checking settings before saving them.
     pub async fn test(&self, candidate: &BackendDescriptor) -> Result<usize> {
-        let trial = {
-            let state = self.state.lock().await;
-            self.make_backend(&state, candidate)?
-        };
+        let trial = self.make_backend(candidate)?;
         let result = async {
             trial.open().await?;
             Ok(trial.summaries().await?.len())
@@ -419,57 +489,65 @@ impl JournalLibrary {
 
     /// Closes the open journal; nothing is open afterwards.
     pub async fn deactivate(&self) -> Result<()> {
-        let mut state = self.state.lock().await;
-        if let Some(task) = state.change_forwarding.take() {
-            task.abort();
-        }
-        if let Some(backend) = state.backend.take() {
-            backend.close().await;
-        }
-        if let Some(id) = state.descriptor.take().map(|d| d.id) {
-            if state.digests_unsaved {
+        let _turn = self.switching.lock().await;
+        self.deactivate_now().await
+    }
+
+    async fn deactivate_now(&self) -> Result<()> {
+        let previous = {
+            let mut state = self.state();
+            if let Some(task) = state.change_forwarding.take() {
+                task.abort();
+            }
+            if let (Some(id), true) = (state.descriptor.as_ref().map(|d| d.id), state.digests_unsaved) {
                 let _ = self.configuration.save_digests(&state.digests, &id);
             }
+            state.generation += 1;
+            state.descriptor = None;
+            state.opened_capabilities = None;
+            state.repository = None;
+            state.summaries.clear();
+            state.digests = EntryDigestCache::default();
+            state.digests_unsaved = false;
+            state.history = None;
+            state.backend.take()
+        };
+        if let Some(previous) = previous {
+            previous.close().await;
         }
-        state.opened_capabilities = None;
-        state.repository = None;
-        state.summaries.clear();
-        state.digests = EntryDigestCache::default();
-        state.digests_unsaved = false;
         self.configuration.save_active_descriptor(None)
     }
 
     // MARK: Configured journals
 
     /// Adds (or replaces) a configured journal without opening it.
-    pub async fn add_journal(&self, journal: BackendDescriptor) -> Result<()> {
-        let mut state = self.state.lock().await;
+    pub fn add_journal(&self, journal: BackendDescriptor) -> Result<()> {
+        let mut state = self.state();
         record(&mut state.journals, &journal);
         self.configuration.save_journals(&state.journals)
     }
 
     /// Renames a journal (`None` or blank: back to its default name).
-    pub async fn rename_journal(&self, id: Uuid, name: Option<&str>) -> Result<()> {
+    pub fn rename_journal(&self, id: Uuid, name: Option<&str>) -> Result<()> {
         let name = name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned);
-        self.update_look(id, |journal| journal.name = name.clone()).await
+        self.update_look(id, |journal| journal.name = name.clone())
     }
 
     /// Turns pages on or off for a journal.
-    pub async fn set_pages(&self, keeps: bool, id: Uuid) -> Result<()> {
-        self.update_look(id, |journal| journal.pages_enabled = Some(keeps)).await
+    pub fn set_pages(&self, keeps: bool, id: Uuid) -> Result<()> {
+        self.update_look(id, |journal| journal.pages_enabled = Some(keeps))
     }
 
     /// Sets a journal's icon and colour.
-    pub async fn set_appearance(&self, symbol: Option<String>, tint: Option<String>, id: Uuid) -> Result<()> {
+    pub fn set_appearance(&self, symbol: Option<String>, tint: Option<String>, id: Uuid) -> Result<()> {
         self.update_look(id, |journal| {
             journal.symbol = symbol.clone();
             journal.tint = tint.clone();
         })
-        .await
     }
 
-    async fn update_look(&self, id: Uuid, change: impl Fn(&mut BackendDescriptor)) -> Result<()> {
-        let mut state = self.state.lock().await;
+    fn update_look(&self, id: Uuid, change: impl Fn(&mut BackendDescriptor)) -> Result<()> {
+        let mut state = self.state();
         let Some(index) = state.journals.iter().position(|j| j.id == id) else { return Ok(()) };
         let before = state.journals[index].clone();
         change(&mut state.journals[index]);
@@ -487,54 +565,59 @@ impl JournalLibrary {
 
     /// Replaces a journal's configuration, reopening it if it is open.
     pub async fn update_journal(&self, journal: BackendDescriptor) -> Result<()> {
-        let mut state = self.state.lock().await;
-        if state.descriptor.as_ref().map(|d| d.id) == Some(journal.id) {
-            if let Some(store) = state.backend.as_ref().and_then(|b| b.as_journal_settings_store()) {
+        let _turn = self.switching.lock().await;
+        let open = self.opened().ok().filter(|o| o.journal == Some(journal.id));
+        if let Some(open) = open {
+            if let Some(store) = open.backend.as_journal_settings_store() {
                 let ours = JournalSettings::describing(&journal, self.registry.schema(&journal.kind).as_ref());
                 let _ = store.write_journal_settings(&ours).await;
             }
-            return self.activate_in(&mut state, journal, true).await;
+            return self.activate_now(journal, true).await;
         }
+        let mut state = self.state();
         record(&mut state.journals, &journal);
         self.configuration.save_journals(&state.journals)
     }
 
     /// Opens the configured journal `id`.
     pub async fn switch_to_journal(&self, id: Uuid) -> Result<()> {
-        let mut state = self.state.lock().await;
-        let target = state
-            .journals
-            .iter()
-            .find(|j| j.id == id)
-            .cloned()
-            .ok_or_else(|| JournalStoreError::invalid("journal", "is no longer one of the configured journals"))?;
-        if state.descriptor.as_ref().map(|d| d.id) == Some(id) {
+        let _turn = self.switching.lock().await;
+        let (target, is_open) = {
+            let state = self.state();
+            let target = state.journals.iter().find(|j| j.id == id).cloned();
+            (target, state.descriptor.as_ref().map(|d| d.id) == Some(id))
+        };
+        let target = target.ok_or_else(|| JournalStoreError::invalid("journal", "is no longer one of the configured journals"))?;
+        if is_open {
             return Ok(());
         }
-        self.activate_in(&mut state, target, true).await
+        self.activate_now(target, true).await
     }
 
     /// Forgets a journal (its files stay where they are). If it was open,
     /// opens the next one; returns the journal open afterwards.
     pub async fn remove_journal(&self, id: Uuid) -> Result<Option<BackendDescriptor>> {
-        let mut state = self.state.lock().await;
-        if !state.journals.iter().any(|j| j.id == id) {
-            return Ok(state.descriptor.clone());
-        }
-        state.journals.retain(|j| j.id != id);
-        self.configuration.save_journals(&state.journals)?;
+        let _turn = self.switching.lock().await;
+        let (was_open, next) = {
+            let mut state = self.state();
+            if !state.journals.iter().any(|j| j.id == id) {
+                return Ok(state.descriptor.clone());
+            }
+            state.journals.retain(|j| j.id != id);
+            self.configuration.save_journals(&state.journals)?;
+            (state.descriptor.as_ref().map(|d| d.id) == Some(id), state.journals.first().cloned())
+        };
         let _ = self.configuration.save_digests(&EntryDigestCache::default(), &id);
-        if state.descriptor.as_ref().map(|d| d.id) != Some(id) {
-            return Ok(state.descriptor.clone());
+        if !was_open {
+            return Ok(self.active_descriptor());
         }
-        match state.journals.first().cloned() {
+        match next {
             Some(next) => {
-                self.activate_in(&mut state, next.clone(), true).await?;
-                Ok(state.descriptor.clone())
+                self.activate_now(next, true).await?;
+                Ok(self.active_descriptor())
             }
             None => {
-                drop(state);
-                self.deactivate().await?;
+                self.deactivate_now().await?;
                 Ok(None)
             }
         }
@@ -545,13 +628,17 @@ impl JournalLibrary {
     /// Lists the open journal again, reusing what the digest cache knows,
     /// and returns the summaries newest first.
     pub async fn refresh(&self) -> Result<Vec<EntrySummary>> {
-        let mut state = self.state.lock().await;
-        self.refresh_in(&mut state).await
-    }
+        let open = self.opened()?;
+        let known = self.state().digests.clone();
+        let listed = open.backend.summaries_reusing(&known).await?;
 
-    async fn refresh_in(&self, state: &mut State) -> Result<Vec<EntrySummary>> {
-        let backend = require(state)?;
-        let listed = backend.summaries_reusing(&state.digests).await?;
+        let mut state = self.state();
+        if state.generation != open.generation {
+            // Another journal was opened meanwhile; this listing is not
+            // its.
+            return Ok(state.summaries.clone());
+        }
+        let state = &mut *state;
         let before = state.digests.clone();
         // A backend that parsed timed entries while listing: keep its reading.
         for summary in listed.iter().filter(|s| s.timed_entries.is_some()) {
@@ -600,7 +687,7 @@ impl JournalLibrary {
             summaries.push(summary);
         }
         state.summaries = summaries;
-        if let Some(id) = state.descriptor.as_ref().map(|d| d.id) {
+        if let Some(id) = open.journal {
             let ids: Vec<EntryId> = state.summaries.iter().map(|s| s.id.clone()).collect();
             state.digests.prune(ids.iter());
             if state.digests_unsaved || state.digests != before {
@@ -614,20 +701,22 @@ impl JournalLibrary {
     /// Reads up to `limit` entries the list shows without a preview, and
     /// fills their previews in. Returns how many were filled.
     pub async fn fill_in_missing_previews(&self, limit: usize) -> usize {
-        let mut state = self.state.lock().await;
-        let Some(backend) = state.backend.clone() else { return 0 };
-        let pending: Vec<EntrySummary> = state
-            .summaries
-            .iter()
-            .filter(|s| state.digests.needs_reading(s) || state.stale_rows.contains(&s.id))
-            .take(limit)
-            .cloned()
-            .collect();
+        let Ok(open) = self.opened() else { return 0 };
+        let pending: Vec<EntrySummary> = {
+            let state = self.state();
+            state
+                .summaries
+                .iter()
+                .filter(|s| state.digests.needs_reading(s) || state.stale_rows.contains(&s.id))
+                .take(limit)
+                .cloned()
+                .collect()
+        };
         if pending.is_empty() {
             return 0;
         }
         let read = futures::future::join_all(pending.iter().map(|summary| {
-            let backend = backend.clone();
+            let backend = open.backend.clone();
             async move {
                 let entry = backend.entry_on(summary.date).await.ok().flatten();
                 let revision = entry.as_ref().and_then(|e| e.metadata.revision.clone()).or_else(|| summary.metadata.revision.clone());
@@ -635,6 +724,12 @@ impl JournalLibrary {
             }
         }))
         .await;
+
+        let mut state = self.state();
+        if state.generation != open.generation {
+            return 0;
+        }
+        let state = &mut *state;
         let mut filled = 0;
         for (id, revision, text) in read {
             let Some(text) = text else {
@@ -653,7 +748,7 @@ impl JournalLibrary {
                 filled += 1;
             }
         }
-        if let Some(id) = state.descriptor.as_ref().map(|d| d.id) {
+        if let Some(id) = open.journal {
             let _ = self.configuration.save_digests(&state.digests, &id);
         }
         filled
@@ -661,14 +756,12 @@ impl JournalLibrary {
 
     /// An entry by id.
     pub async fn entry(&self, id: &EntryId) -> Result<JournalEntry> {
-        let backend = require(&*self.state.lock().await)?;
-        backend.entry(id).await
+        self.opened()?.backend.entry(id).await
     }
 
     /// The entry for a day, if there is one.
     pub async fn entry_on(&self, date: CalendarDate) -> Result<Option<JournalEntry>> {
-        let backend = require(&*self.state.lock().await)?;
-        backend.entry_on(date).await
+        self.opened()?.backend.entry_on(date).await
     }
 
     /// Today's entry, created if there is none yet.
@@ -679,14 +772,20 @@ impl JournalLibrary {
     /// The entry for `date`, created with `text` (or a heading naming the
     /// day) if there is none.
     pub async fn entry_starting_if_needed(&self, date: CalendarDate, text: Option<&str>) -> Result<JournalEntry> {
-        let mut state = self.state.lock().await;
-        let backend = require(&state)?;
+        let backend = self.opened()?.backend;
         if let Some(existing) = backend.entry_on(date).await? {
             return Ok(existing);
         }
         let starter = Self::starter_text(date);
-        let created = backend.create(date, text.unwrap_or(&starter)).await?;
-        let _ = self.refresh_in(&mut state).await;
+        let created = match backend.create(date, text.unwrap_or(&starter)).await {
+            Ok(created) => created,
+            // Made by an overlapping call a moment ago: that one is it.
+            Err(JournalStoreError::EntryAlreadyExists(_)) => {
+                return backend.entry_on(date).await?.ok_or(JournalStoreError::EntryAlreadyExists(date));
+            }
+            Err(error) => return Err(error),
+        };
+        let _ = self.refresh().await;
         Ok(created)
     }
 
@@ -699,19 +798,23 @@ impl JournalLibrary {
     /// committing save also keeps a version in the note's history and
     /// updates the system index.
     pub async fn save(&self, text: &str, id: &EntryId, expecting: Option<&EntryRevision>, intent: SaveIntent) -> Result<EntryMetadata> {
-        let mut state = self.state.lock().await;
-        let backend = require(&state)?;
-        let metadata = backend.write(text, id, expecting, intent).await?;
-        update_cached_summary(&mut state, id, text, &metadata);
+        let open = self.opened()?;
+        let metadata = open.backend.write(text, id, expecting, intent).await?;
+        let (history, indexing, summary) = {
+            let mut state = self.state();
+            if state.generation != open.generation {
+                return Ok(metadata);
+            }
+            update_cached_summary(&mut state, id, text, &metadata);
+            let summary = state.summaries.iter().find(|s| &s.id == id).cloned();
+            (state.history.clone(), state.system_indexing, summary)
+        };
         if intent == SaveIntent::Commit {
-            if let Some(history) = &state.history {
+            if let Some(history) = history {
                 history.record(text, &history_key(id), HistoryReason::Saved, Utc::now());
             }
-            let setting = state.system_indexing;
-            if setting.indexes_anything() {
-                if let Some(summary) = state.summaries.iter().find(|s| &s.id == id) {
-                    let _ = self.index.update(summary, Some(text), setting).await;
-                }
+            if let (true, Some(summary)) = (indexing.indexes_anything(), summary) {
+                let _ = self.index.update(&summary, Some(text), indexing).await;
             }
         }
         Ok(metadata)
@@ -719,10 +822,17 @@ impl JournalLibrary {
 
     /// Deletes an entry.
     pub async fn delete(&self, id: &EntryId) -> Result<()> {
-        let mut state = self.state.lock().await;
-        let date = state.summaries.iter().find(|s| &s.id == id).map(|s| s.date);
-        require(&state)?.delete(id).await?;
-        state.summaries.retain(|s| &s.id != id);
+        let open = self.opened()?;
+        open.backend.delete(id).await?;
+        let date = {
+            let mut state = self.state();
+            if state.generation != open.generation {
+                return Ok(());
+            }
+            let date = state.summaries.iter().find(|s| &s.id == id).map(|s| s.date);
+            state.summaries.retain(|s| &s.id != id);
+            date
+        };
         if let Some(date) = date {
             let _ = self.index.remove(date).await;
         }
@@ -731,44 +841,42 @@ impl JournalLibrary {
 
     /// Sends anything held back by draft saves.
     pub async fn flush(&self) -> Result<()> {
-        let backend = require(&*self.state.lock().await)?;
-        backend.flush().await
+        self.opened()?.backend.flush().await
     }
 
     /// Entries matching `query`, newest first: from the system index when
     /// it is on, else from the backend if it searches remotely, else from
     /// the summaries in memory.
     pub async fn search(&self, query: &EntryQuery) -> Result<Vec<EntrySummary>> {
-        let state = self.state.lock().await;
+        let open = self.opened()?;
+        let indexing = self.state().system_indexing;
         let text = query.text.trim();
         let newest_first = |mut found: Vec<EntrySummary>| {
             found.sort_by_key(|s| std::cmp::Reverse(s.date));
             found
         };
-        if !text.is_empty() && state.system_indexing.indexes_anything() {
-            if let Ok(Some(dates)) = self.index.search(text, state.system_indexing).await {
+        if !text.is_empty() && indexing.indexes_anything() {
+            if let Ok(Some(dates)) = self.index.search(text, indexing).await {
                 let matched: BTreeSet<CalendarDate> = dates.into_iter().collect();
-                let found: Vec<EntrySummary> = state.summaries.iter().filter(|s| matched.contains(&s.date)).cloned().collect();
+                let summaries = self.summaries();
+                let found: Vec<EntrySummary> = summaries.iter().filter(|s| matched.contains(&s.date)).cloned().collect();
                 let mut union = query.narrowed(found);
                 let already: BTreeSet<EntryId> = union.iter().map(|s| s.id.clone()).collect();
-                union.extend(state.summaries.iter().filter(|s| query.matches(s) && !already.contains(&s.id)).cloned());
+                union.extend(summaries.into_iter().filter(|s| query.matches(s) && !already.contains(&s.id)));
                 if !union.is_empty() {
                     return Ok(newest_first(union));
                 }
             }
         }
-        let backend = require(&state)?;
-        let remote = state.opened_capabilities.unwrap_or_else(|| backend.capabilities()).searches_remotely;
-        if !remote {
-            return Ok(newest_first(state.summaries.iter().filter(|s| query.matches(s)).cloned().collect()));
+        if !open.capabilities.searches_remotely {
+            return Ok(newest_first(self.summaries().into_iter().filter(|s| query.matches(s)).collect()));
         }
-        drop(state);
-        Ok(newest_first(backend.search(query).await?))
+        Ok(newest_first(open.backend.search(query).await?))
     }
 
     /// The entries that link to `date`.
-    pub async fn backlinks(&self, date: CalendarDate) -> Vec<EntrySummary> {
-        let state = self.state.lock().await;
+    pub fn backlinks(&self, date: CalendarDate) -> Vec<EntrySummary> {
+        let state = self.state();
         state.summaries.iter().filter(|s| s.date != date && s.linked_dates.contains(&date)).cloned().collect()
     }
 
@@ -776,48 +884,46 @@ impl JournalLibrary {
 
     /// Stores a picture or file for a day's entry.
     pub async fn store_attachment(&self, data: &[u8], preferred_name: &str, date: CalendarDate) -> Result<AttachmentReference> {
-        let backend = self.attachment_backend().await?;
+        let backend = self.attachment_backend()?;
         let store = backend.as_attachment_store().ok_or_else(|| JournalStoreError::Unsupported("storing pictures".to_owned()))?;
         store.store(data, preferred_name, date).await
     }
 
     /// Stores a picture or file for a day or a page.
     pub async fn store_attachment_for(&self, data: &[u8], preferred_name: &str, owner: &AttachmentOwner) -> Result<AttachmentReference> {
-        let backend = self.attachment_backend().await?;
+        let backend = self.attachment_backend()?;
         let store = backend.as_attachment_store().ok_or_else(|| JournalStoreError::Unsupported("storing pictures".to_owned()))?;
         store.store_for(data, preferred_name, owner).await
     }
 
     /// The bytes of a stored file.
     pub async fn attachment(&self, markdown_path: &str) -> Result<Option<Vec<u8>>> {
-        let backend = require(&*self.state.lock().await)?;
+        let backend = self.opened()?.backend;
         match backend.as_attachment_store() {
             Some(store) => store.attachment(markdown_path).await,
             None => Ok(None),
         }
     }
 
-    async fn attachment_backend(&self) -> Result<Arc<dyn JournalBackend>> {
-        let state = self.state.lock().await;
-        let backend = require(&state)?;
-        let stores = state.opened_capabilities.unwrap_or_else(|| backend.capabilities()).stores_attachments;
-        if !stores || backend.as_attachment_store().is_none() {
+    fn attachment_backend(&self) -> Result<Arc<dyn JournalBackend>> {
+        let open = self.opened()?;
+        if !open.capabilities.stores_attachments || open.backend.as_attachment_store().is_none() {
             return Err(JournalStoreError::Unsupported("storing pictures".to_owned()));
         }
-        Ok(backend)
+        Ok(open.backend)
     }
 
     // MARK: Sync
 
     /// Whether the open journal keeps a copy on this device and syncs it.
-    pub async fn keeps_a_local_copy(&self) -> bool {
-        self.state.lock().await.backend.as_ref().is_some_and(|b| b.as_syncing_store().is_some())
+    pub fn keeps_a_local_copy(&self) -> bool {
+        self.opened().is_ok_and(|o| o.backend.as_syncing_store().is_some())
     }
 
     /// Whether the open journal is shown from its copy (server away).
     pub async fn is_serving_from_a_copy(&self) -> bool {
-        let Some(backend) = self.state.lock().await.backend.clone() else { return false };
-        match backend.as_offline_aware() {
+        let Ok(open) = self.opened() else { return false };
+        match open.backend.as_offline_aware() {
             Some(store) => store.is_serving_from_a_copy().await,
             None => false,
         }
@@ -825,23 +931,47 @@ impl JournalLibrary {
 
     /// Syncs the open journal, then takes up any name, icon or colour
     /// another device gave it (and states ours where the journal has none).
+    ///
+    /// Saves and reads go on while it runs. A sync asked for while another
+    /// is running waits for that one; if that one started *after* this
+    /// call, it already covers it and its report is returned, else one more
+    /// sync runs.
     pub async fn sync(&self) -> Result<SyncReport> {
-        let mut state = self.state.lock().await;
-        let backend = require(&state)?;
-        let report = match backend.as_syncing_store() {
+        let asked_at = self.sync_runs.lock().unwrap_or_else(|p| p.into_inner()).started;
+        let _turn = self.syncing.lock().await;
+        {
+            let mut runs = self.sync_runs.lock().unwrap_or_else(|p| p.into_inner());
+            if runs.started > asked_at {
+                if let Some(last) = runs.last.clone() {
+                    return last;
+                }
+            }
+            runs.started += 1;
+        }
+        let outcome = self.sync_once().await;
+        self.sync_runs.lock().unwrap_or_else(|p| p.into_inner()).last = Some(outcome.clone());
+        outcome
+    }
+
+    async fn sync_once(&self) -> Result<SyncReport> {
+        let open = self.opened()?;
+        let report = match open.backend.as_syncing_store() {
             Some(store) => store.sync().await?,
             None => SyncReport::default(),
         };
-        if let (Some(id), Some(store)) = (state.descriptor.as_ref().map(|d| d.id), backend.as_journal_settings_store()) {
+        if let (Some(id), Some(store)) = (open.journal, open.backend.as_journal_settings_store()) {
             let stated = store.journal_settings().await;
-            if let Some(written) = self.reconcile_look(&mut state, id, stated) {
+            if let Some(written) = self.reconcile_look(id, stated) {
                 let _ = store.write_journal_settings(&written).await;
             }
         }
-        if backend.as_syncing_store().is_none() || report.fetched > 0 || report.sent > 0 {
-            if let Some(store) = backend.as_repository_store() {
+        if open.backend.as_syncing_store().is_none() || report.fetched > 0 || report.sent > 0 {
+            if let Some(store) = open.backend.as_repository_store() {
                 if let Some(read) = store.repository_manifest().await {
-                    state.repository = Some(read);
+                    let mut state = self.state();
+                    if state.generation == open.generation {
+                        state.repository = Some(read);
+                    }
                 }
             }
         }
@@ -850,7 +980,8 @@ impl JournalLibrary {
 
     /// Adopts the look the journal states; returns the settings to write
     /// back when the journal's file is missing something this device knows.
-    fn reconcile_look(&self, state: &mut State, id: Uuid, stated: Option<JournalSettings>) -> Option<JournalSettings> {
+    fn reconcile_look(&self, id: Uuid, stated: Option<JournalSettings>) -> Option<JournalSettings> {
+        let mut state = self.state();
         let index = state.journals.iter().position(|j| j.id == id)?;
         if let Some(stated) = &stated {
             let current = state.journals[index].clone();
@@ -901,9 +1032,14 @@ impl JournalLibrary {
         Some(written)
     }
 
+    /// The open backend, if it syncs.
+    fn syncing_backend(&self) -> Option<Arc<dyn JournalBackend>> {
+        self.opened().ok().map(|o| o.backend).filter(|b| b.as_syncing_store().is_some())
+    }
+
     /// Where sync stands.
     pub async fn sync_state(&self) -> SyncState {
-        match self.syncing_backend().await {
+        match self.syncing_backend() {
             Some(backend) => backend.as_syncing_store().expect("checked").sync_state().await,
             None => SyncState::default(),
         }
@@ -911,7 +1047,7 @@ impl JournalLibrary {
 
     /// What sync did lately.
     pub async fn recent_sync_activity(&self) -> Vec<SyncEvent> {
-        match self.syncing_backend().await {
+        match self.syncing_backend() {
             Some(backend) => backend.as_syncing_store().expect("checked").recent_activity().await,
             None => Vec::new(),
         }
@@ -919,7 +1055,7 @@ impl JournalLibrary {
 
     /// The files the copy holds.
     pub async fn held_files(&self) -> Vec<HeldFile> {
-        match self.syncing_backend().await {
+        match self.syncing_backend() {
             Some(backend) => backend.as_syncing_store().expect("checked").held_files().await,
             None => Vec::new(),
         }
@@ -927,7 +1063,7 @@ impl JournalLibrary {
 
     /// The clashes waiting for the user.
     pub async fn sync_conflicts(&self) -> Vec<SyncConflict> {
-        match self.syncing_backend().await {
+        match self.syncing_backend() {
             Some(backend) => backend.as_syncing_store().expect("checked").conflicts().await,
             None => Vec::new(),
         }
@@ -936,10 +1072,10 @@ impl JournalLibrary {
     /// Settles a clash, keeping both sides in the note's history first so
     /// the choice can be undone.
     pub async fn resolve_conflict(&self, path: &str, choice: ConflictChoice) -> Result<()> {
-        let mut state = self.state.lock().await;
-        let Some(backend) = state.backend.clone().filter(|b| b.as_syncing_store().is_some()) else { return Ok(()) };
+        let Some(backend) = self.syncing_backend() else { return Ok(()) };
         let store = backend.as_syncing_store().expect("checked");
-        if let Some(history) = &state.history {
+        let history = self.state().history.clone();
+        if let Some(history) = history {
             if let Some(clash) = store.conflicts().await.into_iter().find(|c| c.path == path) {
                 let key = history_key_for_path(path);
                 for side in [clash.mine, clash.theirs].into_iter().flatten() {
@@ -948,82 +1084,83 @@ impl JournalLibrary {
             }
         }
         store.resolve(path, choice).await?;
-        let _ = self.refresh_in(&mut state).await;
+        let _ = self.refresh().await;
         Ok(())
     }
 
     /// Whether writing is sent by a task behind the editor, for every
     /// journal opened from now on and the one open now.
     pub async fn set_sends_in_the_background(&self, on: bool) {
-        let mut state = self.state.lock().await;
-        state.sends_in_the_background = on;
-        if let Some(sending) = state.backend.as_ref().and_then(|b| b.as_background_sending()) {
+        let backend = {
+            let mut state = self.state();
+            state.sends_in_the_background = on;
+            state.backend.clone()
+        };
+        if let Some(sending) = backend.as_ref().and_then(|b| b.as_background_sending()) {
             sending.set_sends_in_the_background(on).await;
         }
-    }
-
-    async fn syncing_backend(&self) -> Option<Arc<dyn JournalBackend>> {
-        self.state.lock().await.backend.clone().filter(|b| b.as_syncing_store().is_some())
     }
 
     // MARK: History
 
     /// The kept versions of an entry, newest first.
-    pub async fn versions(&self, id: &EntryId) -> Vec<HistoryVersion> {
-        self.state.lock().await.history.as_ref().map(|h| h.versions(&history_key(id))).unwrap_or_default()
+    pub fn versions(&self, id: &EntryId) -> Vec<HistoryVersion> {
+        let history = self.state().history.clone();
+        history.map(|h| h.versions(&history_key(id))).unwrap_or_default()
     }
 
     /// The text of a kept version.
-    pub async fn text_of_version(&self, version: &HistoryVersion) -> Option<String> {
-        self.state.lock().await.history.as_ref().and_then(|h| h.text(version))
+    pub fn text_of_version(&self, version: &HistoryVersion) -> Option<String> {
+        let history = self.state().history.clone();
+        history.and_then(|h| h.text(version))
     }
 
     /// Keeps `text` as a version of an entry (before replacing it, say).
-    pub async fn keep_version(&self, text: &str, id: &EntryId) {
-        if let Some(history) = &self.state.lock().await.history {
+    pub fn keep_version(&self, text: &str, id: &EntryId) {
+        let history = self.state().history.clone();
+        if let Some(history) = history {
             history.record(text, &history_key(id), HistoryReason::SettledAClash, Utc::now());
         }
     }
 
     /// The bytes the history takes on this device.
-    pub async fn history_byte_count(&self) -> u64 {
-        self.state.lock().await.history.as_ref().map_or(0, NoteHistory::byte_count)
+    pub fn history_byte_count(&self) -> u64 {
+        let history = self.state().history.clone();
+        history.as_ref().map_or(0, NoteHistory::byte_count)
     }
 
     /// Forgets every kept version.
-    pub async fn clear_history(&self) -> Result<()> {
-        match &self.state.lock().await.history {
-            Some(history) => history.remove_all(),
-            None => Ok(()),
-        }
+    pub fn clear_history(&self) -> Result<()> {
+        let history = self.state().history.clone();
+        history.map_or(Ok(()), |h| h.remove_all())
     }
 
     // MARK: System index
 
     /// How much the system search index is given.
-    pub async fn system_indexing(&self) -> SystemIndexing {
-        self.state.lock().await.system_indexing
+    pub fn system_indexing(&self) -> SystemIndexing {
+        self.state().system_indexing
     }
 
     /// Changes how much the system index is given, and brings the index in
     /// line (purging what it may no longer hold).
     pub async fn set_system_indexing(&self, setting: SystemIndexing) -> Result<()> {
-        let mut state = self.state.lock().await;
-        let previous = std::mem::replace(&mut state.system_indexing, setting);
+        let previous = std::mem::replace(&mut self.state().system_indexing, setting);
         self.configuration.save_system_indexing(setting)?;
-        self.reindex(&state, previous).await.map(|_| ())
+        self.reindex(setting, previous).await.map(|_| ())
     }
 
     /// Indexes every entry again. Returns how many were indexed.
     pub async fn refresh_system_index(&self) -> Result<usize> {
-        let state = self.state.lock().await;
-        self.reindex(&state, state.system_indexing).await
+        let setting = self.system_indexing();
+        self.reindex(setting, setting).await
     }
 
-    async fn reindex(&self, state: &State, previous: SystemIndexing) -> Result<usize> {
-        let backend = state.backend.clone();
+    async fn reindex(&self, setting: SystemIndexing, previous: SystemIndexing) -> Result<usize> {
+        let backend = self.opened().ok().map(|o| o.backend);
+        let summaries = self.summaries();
         self.index
-            .reconcile(state.system_indexing, previous, &state.summaries, |date| {
+            .reconcile(setting, previous, &summaries, |date| {
                 let backend = backend.clone();
                 async move {
                     match backend {
@@ -1038,15 +1175,10 @@ impl JournalLibrary {
 
 impl Drop for JournalLibrary {
     fn drop(&mut self) {
-        if let Some(task) = self.state.get_mut().change_forwarding.take() {
+        if let Some(task) = self.state().change_forwarding.take() {
             task.abort();
         }
     }
-}
-
-/// The open backend, or `NotOpen`.
-fn require(state: &State) -> Result<Arc<dyn JournalBackend>> {
-    state.backend.clone().ok_or(JournalStoreError::NotOpen)
 }
 
 /// Adds `journal` to `journals`, or replaces the one with its id.
