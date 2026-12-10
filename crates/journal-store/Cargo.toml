@@ -1,0 +1,28 @@
+[package]
+name = "journal-store"
+description = "The journal's storage abstraction: the entry model, the backend trait, the settings schema, the registry, and the text layer above them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
+uuid.workspace = true
+flate2 = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

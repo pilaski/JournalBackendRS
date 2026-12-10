@@ -1,0 +1,20 @@
+[package]
+name = "journal-store-local-folder"
+description = "A journal backend for a folder on this device."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+journal-store = { path = "../journal-store" }
+async-trait.workspace = true
+chrono.workspace = true
+futures.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

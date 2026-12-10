@@ -1,0 +1,16 @@
+[package]
+name = "journal-store-webdav"
+description = "A journal backend for a WebDAV server, with a local mirror for offline use."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+journal-store = { path = "../journal-store" }
+async-trait.workspace = true
+chrono.workspace = true
+futures.workspace = true
+tokio.workspace = true
+url.workspace = true
