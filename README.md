@@ -27,7 +27,7 @@ use journal_store_webdav::WebDavKind;
 
 async fn open_today() -> journal_store::Result<()> {
     let mut registry = BackendRegistry::new(Arc::new(InMemorySecretStore::default()));
-    registry.register(LocalFolderKind);
+    registry.register(LocalFolderKind::default());
     registry.register(WebDavKind::with_local_directory("/var/lib/my-journal-app"));
 
     let configuration = Arc::new(JsonFileConfigurationStore::new("/var/lib/my-journal-app/config")?);

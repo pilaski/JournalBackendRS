@@ -26,7 +26,7 @@ impl LocalFolderBackend {
         fs::create_dir_all(&directory).map_err(|e| JournalStoreError::LocationUnavailable {
             reason: format!("The pictures folder could not be created. {e}"),
         })?;
-        Inner::write_atomically(data, &directory.join(&filename))
+        self.inner.coordinated_write(data, &directory.join(&filename))
             .map_err(|e| JournalStoreError::storage(format!("{filename} could not be saved. {e}")))?;
         Ok(AttachmentReference {
             markdown_path: JournalArrangement::path(&filename, folder),
@@ -105,7 +105,7 @@ impl AttachmentStore for LocalFolderBackend {
         }
         let root = self.inner.directory(attachments.arrangement.folder_of(owner))?;
         let filename = attachment_naming::beside_name(preferred_name, owner, |name| root.join(name).exists());
-        Inner::write_atomically(data, &root.join(&filename))
+        self.inner.coordinated_write(data, &root.join(&filename))
             .map_err(|e| JournalStoreError::storage(format!("{filename} could not be saved. {e}")))?;
         Ok(AttachmentReference {
             markdown_path: attachments.beside_path(&filename, owner),
@@ -121,7 +121,7 @@ impl AttachmentStore for LocalFolderBackend {
         let root = self.inner.require_folder()?;
         let decoded = percent_decode_or_keep(markdown_path);
         let path = decoded.split('/').filter(|c| !c.is_empty() && *c != ".").fold(root, |p, c| p.join(c));
-        Inner::write_atomically(data, &path)
+        self.inner.coordinated_write(data, &path)
     }
 
     async fn attachment(&self, markdown_path: &str) -> Result<Option<Vec<u8>>> {
@@ -142,7 +142,7 @@ impl AttachmentStore for LocalFolderBackend {
 
     async fn replace_attachment(&self, markdown_path: &str, data: &[u8]) -> Result<()> {
         match self.resolved_attachment_path(markdown_path)? {
-            Some(path) if path.exists() => Inner::write_atomically(data, &path),
+            Some(path) if path.exists() => self.inner.coordinated_write(data, &path),
             _ => Err(JournalStoreError::Unsupported("replacing a file that is not there".to_owned())),
         }
     }
@@ -154,7 +154,9 @@ impl AttachmentStore for LocalFolderBackend {
         if !path.exists() {
             return Ok(());
         }
-        fs::remove_file(&path).map_err(|e| JournalStoreError::storage(format!("{markdown_path} could not be deleted. {e}")))
+        self.inner
+            .coordinated_remove(&path)
+            .map_err(|e| JournalStoreError::storage(format!("{markdown_path} could not be deleted. {e}")))
     }
 
     async fn stored_attachments(&self) -> Result<Vec<StoredAttachment>> {

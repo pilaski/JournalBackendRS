@@ -19,6 +19,7 @@ use journal_store::{
     JournalEntry, JournalStoreError, Result,
 };
 
+use crate::access::{FolderAccess, PlainFolderAccess};
 use crate::LocalFolderKind;
 
 /// A journal in a folder on this device.
@@ -42,6 +43,8 @@ pub(crate) struct Inner {
     pub capabilities: BackendCapabilities,
     /// How often the folder is looked at for changes made elsewhere.
     pub look_interval: Duration,
+    /// How the folder and its files are got at (bookmarks, coordination).
+    pub access: Arc<dyn FolderAccess>,
     /// Everything that changes while open.
     pub state: Mutex<State>,
 }
@@ -58,6 +61,10 @@ pub(crate) struct State {
     pub changes: Option<tokio::sync::mpsc::UnboundedSender<BackendChange>>,
     /// The task looking at the folder.
     pub looking: Option<tokio::task::JoinHandle<()>>,
+    /// What keeps the folder usable while open (see [`ResolvedFolder::access`]).
+    ///
+    /// [`ResolvedFolder::access`]: crate::ResolvedFolder::access
+    pub access_grant: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl LocalFolderBackend {
@@ -96,15 +103,28 @@ impl LocalFolderBackend {
                     searches_remotely: false,
                 },
                 look_interval,
+                access: Arc::new(PlainFolderAccess),
                 state: Mutex::new(State {
                     folder: None,
                     attachments,
                     watched_revisions: HashMap::new(),
                     changes: None,
                     looking: None,
+                    access_grant: None,
                 }),
             }),
         }
+    }
+
+    /// The same backend, getting at its folder through `access` (on Apple
+    /// platforms: bookmarks, file coordination, iCloud downloads). Call
+    /// before opening.
+    pub fn with_access(self, access: Arc<dyn FolderAccess>) -> Self {
+        let inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner,
+            Err(shared) => panic!("with_access is for a backend not yet shared ({} clones)", Arc::strong_count(&shared)),
+        };
+        Self { inner: Arc::new(Inner { access, ..inner }) }
     }
 
     /// A backend for the folder at `path`, with default settings.
@@ -160,6 +180,36 @@ impl Inner {
             EntryRevision::new(format!("{seconds}-{byte_count}"))
         });
         EntryMetadata { revision, modified_at, byte_count: Some(byte_count), ..Default::default() }
+    }
+
+    /// Writes `data` to `path` as [`write_atomically`](Self::write_atomically)
+    /// does, coordinated with other processes.
+    pub fn coordinated_write(&self, data: &[u8], path: &Path) -> Result<()> {
+        self.access.coordinate_writing(path, &mut |target| Self::write_atomically(data, target))
+    }
+
+    /// Removes `path` (if it is there), coordinated with other processes.
+    pub fn coordinated_remove(&self, path: &Path) -> Result<()> {
+        self.access.coordinate_writing(path, &mut |target| match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(JournalStoreError::storage(error.to_string())),
+        })
+    }
+
+    /// Reads `path`, coordinated with other processes. Errors keep their
+    /// `io` kind, so a caller can tell a missing file apart.
+    pub fn coordinated_read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let mut outcome = None;
+        let coordinated = self.access.coordinate_reading(path, &mut |target| {
+            outcome = Some(fs::read(target));
+            Ok(())
+        });
+        match (coordinated, outcome) {
+            (Ok(()), Some(read)) => read,
+            (Err(error), _) => Err(std::io::Error::other(error.to_string())),
+            (Ok(()), None) => Err(std::io::Error::other("The file was not read.")),
+        }
     }
 
     /// Writes `data` to `path` through a scratch file and a rename, creating
@@ -233,9 +283,14 @@ impl JournalBackend for LocalFolderBackend {
     async fn open(&self) -> Result<OpenResult> {
         let inner = &self.inner;
         let mut result = OpenResult::default();
-        let path = inner.reference.resolved_path().ok_or_else(|| JournalStoreError::LocationUnavailable {
-            reason: "It is not a folder on this device. Choose it again in Settings.".to_owned(),
-        })?;
+        let resolved = inner.access.resolve(&inner.reference)?;
+        let path = resolved.path;
+        if let Some(refreshed) = resolved.refreshed {
+            let mut settings = BackendSettings::default();
+            settings.set(LocalFolderKind::FOLDER_KEY, Some(SettingValue::Folder(refreshed)));
+            result.updated_settings = Some(settings);
+        }
+        inner.state().access_grant = resolved.access;
         // A folder kept by path inside an earlier app container is the same
         // folder in this one (an iOS restore); hand the corrected path back.
         let path = match std::env::var_os("HOME").map(PathBuf::from).and_then(|home| {
@@ -292,7 +347,10 @@ impl JournalBackend for LocalFolderBackend {
 
     async fn close(&self) {
         self.stop_watching();
-        self.inner.state().folder = None;
+        let mut state = self.inner.state();
+        state.folder = None;
+        // Ends the platform's access to the folder, if it granted any.
+        state.access_grant = None;
     }
 
     async fn summaries(&self) -> Result<Vec<EntrySummary>> {

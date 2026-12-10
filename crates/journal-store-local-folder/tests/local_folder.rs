@@ -155,3 +155,65 @@ async fn file_system_events_wake_a_look() {
     assert_eq!(change, BackendChange::EntryChanged(journal_store::EntryId::new("2026-09-10")));
     backend.close().await;
 }
+
+/// A platform's folder access is asked to resolve the folder, coordinates
+/// every read and write, and its grant is released on close.
+#[tokio::test]
+async fn goes_through_the_platforms_folder_access() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use journal_store::backend::{AttachmentLocation, FolderReference};
+    use journal_store_local_folder::{FileOperation, FolderAccess, ResolvedFolder};
+
+    #[derive(Default)]
+    struct Counting {
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+        grants: Arc<AtomicUsize>,
+    }
+    /// Counts the grants alive.
+    struct Grant(Arc<AtomicUsize>);
+    impl Drop for Grant {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl FolderAccess for Counting {
+        fn resolve(&self, reference: &FolderReference) -> journal_store::Result<ResolvedFolder> {
+            self.grants.fetch_add(1, Ordering::SeqCst);
+            Ok(ResolvedFolder {
+                path: reference.resolved_path().unwrap(),
+                refreshed: None,
+                access: Some(Box::new(Grant(self.grants.clone()))),
+            })
+        }
+        fn coordinate_reading(&self, path: &Path, read: FileOperation<'_>) -> journal_store::Result<()> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            read(path)
+        }
+        fn coordinate_writing(&self, path: &Path, write: FileOperation<'_>) -> journal_store::Result<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            write(path)
+        }
+    }
+
+    let folder = tempfile::tempdir().unwrap();
+    let access = Arc::new(Counting::default());
+    let backend = LocalFolderBackend::new(FolderReference::from_path(folder.path()).unwrap(), AttachmentLocation::default())
+        .with_access(access.clone());
+    backend.open().await.unwrap();
+    assert_eq!(access.grants.load(Ordering::SeqCst), 1);
+
+    let created = backend.create(day(), "Hello").await.unwrap();
+    let writes = access.writes.load(Ordering::SeqCst);
+    assert!(writes >= 1);
+    assert_eq!(backend.entry(&created.id).await.unwrap().text, "Hello");
+    assert!(access.reads.load(Ordering::SeqCst) >= 1);
+    backend.delete(&created.id).await.unwrap();
+    assert!(access.writes.load(Ordering::SeqCst) > writes);
+
+    backend.close().await;
+    assert_eq!(access.grants.load(Ordering::SeqCst), 0, "the grant is released on close");
+}

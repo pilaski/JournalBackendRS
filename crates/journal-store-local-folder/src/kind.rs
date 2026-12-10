@@ -10,15 +10,41 @@ use journal_store::backend::{
 use journal_store::configuration::SecretStore;
 use journal_store::{JournalBackend, JournalStoreError, Result};
 
+use crate::access::{FolderAccess, PlainFolderAccess};
 use crate::LocalFolderBackend;
 
 /// The local-folder kind of backend, for a [`BackendRegistry`].
 ///
 /// [`BackendRegistry`]: journal_store::BackendRegistry
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LocalFolderKind;
+///
+/// `LocalFolderKind::default()` uses folders by path; [`with_access`]
+/// hands every backend it makes a platform [`FolderAccess`] (on Apple
+/// platforms, `journal-store-apple`'s).
+///
+/// [`with_access`]: LocalFolderKind::with_access
+#[derive(Clone)]
+pub struct LocalFolderKind {
+    access: Arc<dyn FolderAccess>,
+}
+
+impl Default for LocalFolderKind {
+    fn default() -> Self {
+        Self { access: Arc::new(PlainFolderAccess) }
+    }
+}
+
+impl std::fmt::Debug for LocalFolderKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalFolderKind").finish_non_exhaustive()
+    }
+}
 
 impl LocalFolderKind {
+    /// A kind whose backends get at their folders through `access`.
+    pub fn with_access(access: Arc<dyn FolderAccess>) -> Self {
+        Self { access }
+    }
+
     /// The registered name, shared with the Swift app.
     pub const KIND: &'static str = "local-folder";
     /// The setting holding the journal's folder.
@@ -105,10 +131,11 @@ impl JournalBackendType for LocalFolderKind {
             .require(Self::FOLDER_KEY, "no folder has been chosen")?
             .folder_value()
             .ok_or_else(|| JournalStoreError::invalid(Self::FOLDER_KEY, "is not a folder"))?;
-        Ok(Arc::new(LocalFolderBackend::new(
+        let backend = LocalFolderBackend::new(
             reference.clone(),
             AttachmentLocation::from_settings(settings, Self::ATTACHMENT_FOLDER_KEY),
-        )))
+        );
+        Ok(Arc::new(backend.with_access(self.access.clone())))
     }
 
     fn settings_for_provider(

@@ -14,7 +14,7 @@
 //!
 //! # async fn demo() -> journal_store::Result<()> {
 //! let mut registry = BackendRegistry::default();
-//! registry.register(LocalFolderKind);
+//! registry.register(LocalFolderKind::default());
 //! let settings = BackendSettings::default()
 //!     .with(LocalFolderKind::FOLDER_KEY, SettingValue::Folder(FolderReference::from_path("/tmp/journal")?));
 //! let backend = registry.make_backend(&BackendDescriptor::new(LocalFolderKind::kind_name(), settings))?;
@@ -25,6 +25,7 @@
 
 #![warn(missing_docs)]
 
+mod access;
 mod attachments;
 mod backend;
 mod coordination;
@@ -34,5 +35,6 @@ mod kind;
 mod pages;
 mod watching;
 
+pub use access::{FileOperation, FolderAccess, PlainFolderAccess, ResolvedFolder};
 pub use backend::LocalFolderBackend;
 pub use kind::LocalFolderKind;

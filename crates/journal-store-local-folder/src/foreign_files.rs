@@ -47,11 +47,11 @@ impl ForeignFileStore for LocalFolderBackend {
 
     async fn foreign_file_text(&self, file: &ForeignFile) -> Result<Option<String>> {
         let Some(path) = self.foreign_path(file)? else { return Ok(None) };
-        Ok(std::fs::read(path).ok().and_then(|d| String::from_utf8(d).ok()))
+        Ok(self.inner.coordinated_read(&path).ok().and_then(|d| String::from_utf8(d).ok()))
     }
 
     async fn remove_foreign_file(&self, file: &ForeignFile) -> Result<()> {
         let Some(path) = self.foreign_path(file)? else { return Ok(()) };
-        std::fs::remove_file(path).map_err(|e| JournalStoreError::storage(e.to_string()))
+        self.inner.coordinated_remove(&path)
     }
 }

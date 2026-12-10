@@ -9,7 +9,6 @@
 //! downloads the file -- typically the iCloud client -- and gives up after
 //! [`DOWNLOAD_WAIT`].)
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -51,12 +50,13 @@ impl LocalFolderBackend {
             return Ok(None);
         }
         if is_placeholder(path) {
+            self.inner.access.request_download(path);
             let deadline = Instant::now() + DOWNLOAD_WAIT;
             while is_placeholder(path) && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
-        match fs::read(path) {
+        match self.inner.coordinated_read(path) {
             Ok(data) => Ok(Some(data)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(JournalStoreError::storage(format!(
                 "{} is in iCloud and has not been downloaded to this device yet.",
@@ -74,7 +74,7 @@ impl LocalFolderBackend {
                 return Err(JournalStoreError::Conflict { expected: Some(expected.clone()), actual: current });
             }
         }
-        Inner::write_atomically(data, path)?;
+        self.inner.coordinated_write(data, path)?;
         self.note_own_change(path);
         Ok(Inner::metadata_at(path))
     }
@@ -84,7 +84,7 @@ impl LocalFolderBackend {
         if exists_or_is_coming(path) {
             return Err(exists());
         }
-        Inner::write_atomically(data, path)?;
+        self.inner.coordinated_write(data, path)?;
         self.note_own_change(path);
         Ok(())
     }
@@ -93,7 +93,7 @@ impl LocalFolderBackend {
     pub(crate) fn delete_document(&self, path: &Path) -> Result<()> {
         for target in [path.to_path_buf(), placeholder_path(path)] {
             if target.exists() {
-                fs::remove_file(&target).map_err(|e| JournalStoreError::storage(e.to_string()))?;
+                self.inner.coordinated_remove(&target)?;
             }
         }
         self.note_own_change(path);
@@ -110,17 +110,15 @@ impl LocalFolderBackend {
         if is_placeholder(path) {
             let _ = self.read_document(path).await?;
         }
-        let current = fs::read(path).ok();
+        let current = self.inner.coordinated_read(path).ok();
         match change(current.as_deref())? {
             Some(updated) => {
                 if Some(&updated) != current.as_ref() {
-                    Inner::write_atomically(&updated, path)?;
+                    self.inner.coordinated_write(&updated, path)?;
                 }
             }
             None => {
-                if path.exists() {
-                    fs::remove_file(path).map_err(|e| JournalStoreError::storage(e.to_string()))?;
-                }
+                self.inner.coordinated_remove(path)?;
             }
         }
         self.note_own_change(path);
