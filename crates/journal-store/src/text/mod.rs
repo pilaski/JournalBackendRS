@@ -29,5 +29,3 @@ pub use subpages::{PageLink, PageTree, PageTreeNode, SubpageNaming};
 pub use timed_entries::{TimeOfDay, TimedEntries, TimedEntry};
 pub use timed_note::TimedNote;
 
-pub(crate) use entry_preview::strip_inline_markup;
-pub(crate) use timed_entries::atx_heading;

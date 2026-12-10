@@ -64,7 +64,7 @@ impl TimedNote {
     }
 
     /// The note after `text` was written into `day` at `range`.
-    pub(crate) fn written(&self, text: String, day: String, range: std::ops::Range<usize>, metadata: EntryMetadata) -> Self {
+    pub fn written(&self, text: String, day: String, range: std::ops::Range<usize>, metadata: EntryMetadata) -> Self {
         Self {
             id: self.id.clone(),
             date: self.date,

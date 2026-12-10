@@ -206,9 +206,14 @@ impl FolderReference {
         self.url.to_file_path().ok()
     }
 
-    /// The local path of the journal's own folder (after `subpath`).
+    /// The local path of the journal's own folder.
+    ///
+    /// That is `url` itself: `subpath` only says where the journal is inside
+    /// the folder a *bookmark* names (see [`folder_inside`](Self::folder_inside)),
+    /// and `url` already points at the journal. This mirrors the Swift
+    /// version off Apple platforms, where bookmarks are never resolved.
     pub fn resolved_path(&self) -> Option<std::path::PathBuf> {
-        self.path().map(|p| self.folder_inside(&p))
+        self.path()
     }
 
     /// The folder's name, for showing.
