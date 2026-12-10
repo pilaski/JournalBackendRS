@@ -24,6 +24,10 @@ the same change in the other.
 | `JournalLibrary.swift` (core) | `journal-store/src/library.rs` |
 | `JournalStoreLocalFolder/*` | `journal-store-local-folder/src/*` |
 | `JournalStoreWebDAV/*` | `journal-store-webdav/src/*` |
+| `Configuration/SecretStore.swift` (`KeychainSecretStore`) | `journal-store-keyring` |
+| `Model/FolderAccess.swift` (`SecurityScopedFolder`), `LocalFolderCoordination.swift` (coordination, downloads) | `journal-store-local-folder/src/access.rs` (the hook), `journal-store-apple/src/folder_access.rs` |
+| `Search/CoreSpotlightIndex.swift` | `journal-store-apple/src/spotlight.rs` |
+| – (no Swift counterpart: Spotlight answers in-app search there) | `journal-store-tantivy` |
 
 Swift protocol conformances that the code discovers with `as?` (`backend as?
 any PageStore`) are `as_page_store()`, `as_attachment_store()`,
@@ -52,26 +56,42 @@ build on is here, so each can be added without changing what exists.
   journal is opened.
 - **Sharing** (`Sharing/*`: the share inbox, composition, placement and
   drain). It is tied to the app's share extension.
-- **Logging** – Swift logs through `os.Logger` (`JournalLog`). The Rust
-  crates do not log; failures that Swift logs and then swallows are
-  swallowed silently.
 
 ## Where the platforms differ
 
-- **Security-scoped bookmarks** (`FolderAccess.swift`). A `FolderReference`
-  keeps its bookmark data so the JSON round-trips, but the Rust side never
-  resolves it: it uses the folder's path. On Apple platforms an app using
-  this port has to resolve bookmarks itself.
-- **Keychain** → `SecretStore`, with only an in-memory implementation here.
-- **Core Spotlight** → `EntryIndex`; no index ships (`NoEntryIndex`).
-- **File coordination and iCloud.** The Swift local-folder backend uses
-  `NSFileCoordinator` and asks iCloud to download placeholders. Here files
-  are read and written directly (writes are still atomic: temporary file and
-  rename), and an iCloud placeholder (`.name.icloud`) is waited for (up to
-  ten seconds) but never requested.
+- **Security-scoped bookmarks, file coordination, iCloud downloads.** The
+  local-folder backend asks a `FolderAccess` to resolve its folder, to
+  coordinate each read and write, and to request a placeholder's download.
+  The default (`PlainFolderAccess`) uses paths and plain file I/O, which is
+  what the Swift version does off Apple platforms; `journal-store-apple`'s
+  `AppleFolderAccess` does what the Swift version does on them (resolve the
+  bookmark with the same options, hold the scope while open and stop it on
+  the URL it was started on, re-mint a stale bookmark from the bookmarked
+  folder, coordinate with `.forReplacing` / `.forDeleting`). One difference:
+  Swift names its folder watcher as the coordinator's file presenter, so its
+  own writes are not reported back to it; Rust records its own writes
+  instead (as it does everywhere), so no presenter is needed.
+- **Keychain** → `journal-store-keyring`. On macOS it uses the login keychain
+  with the Swift store's service and account, so it finds the same items.
+  The Swift store sets `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`;
+  the keyring crates do not expose that attribute (the legacy macOS keychain
+  has none; on iOS the protected store's default, "after first unlock",
+  applies).
+- **Core Spotlight** → `journal-store-apple`'s `SpotlightEntryIndex`, a line
+  for line port of `CoreSpotlightIndex` (same items, domain, query string).
+  Everywhere, `journal-store-tantivy` gives the library a fast in-app index;
+  it matches word beginnings (`walk` finds "walking") where Spotlight's query
+  matches anywhere in a word.
 - **Watching a folder.** Swift uses `NSFilePresenter` / FSEvents on Apple
-  platforms and a timer elsewhere; Rust always uses the timer (every five
-  seconds, `LocalFolderBackend::look_for_changes` to look at once).
+  platforms and a five-second timer elsewhere. Rust uses `notify`
+  (FSEvents, inotify, ReadDirectoryChangesW) to *wake* the same revision
+  comparison the timer runs, with a one-minute timer as a safety net; with
+  the `watch` feature off, or where events cannot be had, the five-second
+  timer. `LocalFolderBackend::look_for_changes` looks at once.
+- **Logging.** Swift logs through `os.Logger` (`JournalLog`); Rust through
+  `tracing`. Failures that Swift logs and then swallows are logged as
+  warnings and swallowed the same way. The app chooses the subscriber
+  (`tracing-oslog` reaches the same unified log on Apple platforms).
 - **Network reachability** (`NWPathMonitor`) is not ported: the WebDAV
   backend finds out the server is away when a request fails, as Swift does
   off Apple platforms.
@@ -93,16 +113,35 @@ build on is here, so each can be added without changing what exists.
   splits on Windows line endings can differ by the `\r`.
 - **Search snippet offsets** are Unicode scalar offsets, not grapheme
   offsets.
-- **Diacritic folding and Finder-like ordering** (`localizedStandardCompare`)
-  are approximations: NFD decomposition with combining marks dropped, and a
-  case-insensitive comparison that orders runs of digits by value. They agree
-  with Foundation on ordinary names, not on every locale's rules.
-- **Concurrency.** The Swift backends and library are actors. Here each
-  backend keeps its state behind a `std::sync::Mutex` that is never held
-  across an `await`, with a per-file async lock so two sends of one file
-  never overlap; the library holds an async lock for the whole of each call.
-  The library therefore does not re-enter itself the way an actor can: a
-  long sync holds other library calls until it ends.
+- **Diacritic folding and Finder-like ordering** (`localizedStandardCompare`).
+  Folding is NFD decomposition with combining marks dropped. Ordering, by
+  default, is an approximation (folded code points, runs of digits by
+  value) that agrees with Foundation on ordinary Latin-script names; the
+  core's `icu` feature uses the Unicode Collation Algorithm instead (ICU4X,
+  CLDR root order, numeric), which is what Foundation builds on. Neither
+  follows the user's locale, as Foundation's does: the root order is used.
+  The feature is not a separate crate because the ordering is used inside
+  the core (sub-pages, folder listings), and a crate could only reach it
+  through global state.
+- **Concurrency.** The Swift backends and library are actors, which let
+  other calls in whenever one awaits. Rust gets the same effect without
+  actors: each backend and the library keep their state behind a
+  `std::sync::Mutex` that is never held across an `await`, so a slow sync,
+  listing or read never holds up a save. Where Swift relies on an actor's
+  re-entrancy being harmless, Rust is explicit:
+  - a *generation* counter, bumped when a journal is opened or closed, lets
+    the outcome of a call that started under the previous journal be
+    dropped instead of applied to the new one;
+  - opening, switching, removing and closing journals take turns (one async
+    lock), so two switches cannot interleave their steps; in Swift the
+    actor's turn-taking, together with the generation check, covers this;
+  - overlapping `sync` calls are merged: a call that arrives while a sync
+    runs waits for it and, if that sync started after it was asked for,
+    shares its report, else runs one more;
+  - in the WebDAV backend a per-file async lock keeps two sends of one file
+    from overlapping.
+  Many library getters are plain (non-`async`) functions for the same
+  reason: they only read the state.
 - **Revisions of local files** are `"<modification time>-<size>"`, as in
   Swift, but the time is formatted by Rust's float printing; the strings are
   only ever compared on one device, so this never crosses platforms.
@@ -119,3 +158,15 @@ build on is here, so each can be added without changing what exists.
 - `JournalLibrary` is about 3,900 lines of Swift with another 2,500 in
   extensions; porting it whole was out of scope for this pass, hence the
   list above.
+- No Rust WebDAV client crate sends conditional writes (`If-Match`,
+  `If-None-Match: *`), which every save relies on to detect conflicts, so
+  the client stays in `journal-store-webdav` (on `reqwest` and `quick-xml`).
+  Its tests run against `dav-server`, an independent server.
+- `journal-store-apple` could only be type-checked here (for
+  `aarch64-apple-darwin` and `aarch64-apple-ios`): no Mac was available, so
+  bookmark resolution, coordination, downloads and Spotlight have not been
+  run. Its `unsafe` blocks are commented with what each relies on; two
+  wrappers declare `NSURL` and `CSSearchQuery` handles `Send`, which objc2
+  does not, on the grounds given there.
+- Several dependencies (keyring stores, `notify`, `tantivy`, ICU4X) need
+  Rust 1.88; the core alone still builds with 1.80.
