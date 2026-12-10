@@ -9,6 +9,7 @@ members = [
     "crates/journal-store",
     "crates/journal-store-local-folder",
     "crates/journal-store-webdav",
+    "crates/journal-store-keyring",
 ]
 
 [workspace.package]

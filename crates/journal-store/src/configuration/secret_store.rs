@@ -8,10 +8,11 @@ use crate::backend::{Result, SecretRef};
 /// Keeps credentials out of settings files.
 ///
 /// Settings name a secret by [`SecretRef`]; the value lives here. The Swift
-/// app uses the Apple keychain. This crate ships only an in-memory store: a
-/// platform credential store (macOS Keychain, Windows Credential Manager,
-/// the Secret Service on Linux) belongs to the embedding app, which
-/// implements this trait over it.
+/// app uses the Apple keychain. This crate ships only an in-memory store, so
+/// that the core needs no platform API: the `journal-store-keyring` crate
+/// implements this trait over the platform's credential store (macOS and iOS
+/// Keychain, Windows Credential Manager, the Secret Service on Linux), and an
+/// app can implement it over anything else.
 pub trait SecretStore: Send + Sync {
     /// The secret for `reference`, if one is stored.
     fn secret(&self, reference: &SecretRef) -> Result<Option<String>>;
