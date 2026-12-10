@@ -1,0 +1,22 @@
+[package]
+name = "journal-store-tantivy"
+description = "A full-text search index for the journal, on tantivy: the library's EntryIndex on every platform."
+version.workspace = true
+edition.workspace = true
+# tantivy needs a newer compiler than the core.
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+journal-store = { path = "../journal-store" }
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# On-disk indexes (mmap) with compressed stored text; no stemmers or
+# stop-word lists: a journal is in whatever language its writer uses.
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "lz4-compression"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

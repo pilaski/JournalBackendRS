@@ -3,9 +3,9 @@
 //! The Swift app indexes entries in Spotlight through Core Spotlight. That
 //! index is Apple-only, so this crate keeps the platform-neutral part -- the
 //! user's setting, what each entry contributes, and the reconciliation loop --
-//! behind the [`EntryIndex`] trait. An embedding app plugs in its platform's
-//! index (Windows Search, a desktop-search daemon, or nothing:
-//! [`NoEntryIndex`]).
+//! behind the [`EntryIndex`] trait. An embedding app plugs in an index:
+//! `journal-store-tantivy` (a full-text index of its own, on every
+//! platform), Spotlight on Apple platforms, or nothing ([`NoEntryIndex`]).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
