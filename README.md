@@ -6,7 +6,8 @@ in a folder or on a WebDAV server, as journals of days, timed notes and pages.
 It is a port of the Swift package
 [JournalBackendKit](https://github.com/pilaski/JournalBackendKit) and reads
 and writes the same files, so a journal can be opened by either. What was
-ported, what was left out and why is in [PORTING.md](PORTING.md).
+ported, what was left out and why is in [PORTING.md](PORTING.md); a
+feature-by-feature comparison is in [FEATURES.md](FEATURES.md).
 
 | Crate | What it is |
 | --- | --- |
