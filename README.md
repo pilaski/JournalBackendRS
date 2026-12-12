@@ -9,6 +9,9 @@ and writes the same files, so a journal can be opened by either. What was
 ported, what was left out and why is in [PORTING.md](PORTING.md); a
 feature-by-feature comparison is in [FEATURES.md](FEATURES.md).
 
+**Status: parked** (2026-12-12). Where it stands, the open work in order and
+how to resume are in [STATUS.md](STATUS.md).
+
 | Crate | What it is |
 | --- | --- |
 | [`journal-store`](crates/journal-store) | The model, the backend trait, the settings schema, the registry, the text layer (previews, tags, links, timed notes, pages), the on-device stores sync needs, and `JournalLibrary` above them. |
